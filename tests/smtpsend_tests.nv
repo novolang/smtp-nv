@@ -41,7 +41,7 @@ impl SmtpTransport[] for SmtpTape
         Ok(bytes.len(data))
 
     fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
-        Ok(self.incoming)
+        Ok(bytes.clone(self.incoming))
 
     fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
         Ok(SmtpTls { conn: 0, hostname: hostname })
