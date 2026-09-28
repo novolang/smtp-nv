@@ -1,6 +1,6 @@
 [package]
 name        = "smtp-nv"
-version     = "0.0.3"
+version     = "0.0.4"
 description = "SMTP submission (RFC 6409): EHLO and the capability list, STARTTLS as a transport that replaces itself, AUTH PLAIN, LOGIN and CRAM-MD5, the envelope and DATA with dot-stuffing, pipelining, and an RFC 5322 message builder with MIME multipart bodies.  The command and reply codec is a sans-IO module of this package.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
@@ -50,12 +50,12 @@ novo        = ">= 0.9.1"
 # Media types for the body parts: `MimeType`, the parser, and the
 # extension table a file attachment's type is looked up in.  `core`, so
 # `dep-layer` holds.
-mime-nv = "^0.0.1"
+mime-nv = "^0.1.0"
 
 # base64, which SMTP needs in three different places — the AUTH
 # exchange, `Content-Transfer-Encoding: base64` on an attachment, and
 # the encoded-word form of a header with a non-ASCII character in it.
-base64-nv = "^0.0.1"
+base64-nv = "^0.1.1"
 
 # HMAC-MD5, for CRAM-MD5 and nothing else.  MD5 is broken for every
 # purpose that depends on collisions being hard and this is not one of
@@ -69,4 +69,4 @@ crypto-nv = "^0.1"
 # `Tue, 1 Jul 2003 10:52:37 +0200` — is not RFC 3339's, so the
 # rendering is in `smtpmsg` and what comes from here is the arithmetic
 # under it: `CivilDateTime`, the weekday, and the month.
-calendar-nv = "^0.0.2"
+calendar-nv = "^0.2.0"
