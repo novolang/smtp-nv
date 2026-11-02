@@ -1,7 +1,5 @@
 // smtpsend.nv — the session: EHLO, STARTTLS, AUTH, the envelope, DATA.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **EVERYTHING THE SERVER SAID BEFORE STARTTLS IS DISCARDED.**  That
 // is the load-bearing rule of this module and the reason the session
 // is a value rather than a connection with fields.  Before the TLS
@@ -35,7 +33,11 @@
 // which turns a twelve-recipient message from thirteen round trips
 // into two.  `DATA` is a barrier and so is every AUTH exchange.
 
+use smtpmsg
+use smtpauth
 use smtpwire
+use std.time
+use smtptrans
 
 // Where a session is.
 pub enum SmtpSessionState
@@ -132,6 +134,562 @@ pub struct SmtpStepResult
     session: SmtpSession
     events: [SmtpSessionEvent]
 
+// ── the arithmetic every step is built from ──────────────────────────
+
+// How many bytes one read of a reply asks for.
+//
+// A reply is small — the longest capability list is a few hundred
+// bytes — and a body is not read through this at all: it is handed to
+// `smtp_send` in one piece.
+const SMTP_REPLY_CHUNK = 4096
+
+// The code that ends an AUTH exchange in the client's favour.
+const SMTP_AUTH_OK = 235
+
+// The code that asks for another line of an AUTH exchange, whatever
+// mechanism is under it.
+const SMTP_AUTH_PROMPT = 334
+
+// The code that says DATA was accepted and the body may follow.  A
+// `3yz` and not a `2yz`, because the reply that counts has not arrived
+// yet.
+const SMTP_DATA_GO = 354
+
+// A reply with the session that read it.
+struct SmtpRead
+    session: SmtpSession
+    reply: SmtpReply
+
+// Several replies with the session that read them, in order.
+struct SmtpAnswers
+    session: SmtpSession
+    replies: [SmtpReply]
+
+// One reply's effect on an AUTH exchange.
+struct SmtpAuthAdvance
+    state: SmtpAuthState
+    // The line to send next, or `None` when there is nothing more to
+    // send.
+    line: ?Str
+    // True when the server ended the exchange in the client's favour.
+    done: Bool
+
+// Where `state` is, as the words a person reads.
+fn state_name(state: SmtpSessionState) -> Str
+    match state
+        SmtpAwaitingGreeting => "awaiting the greeting"
+        SmtpGreeted          => "greeted"
+        SmtpReady            => "ready"
+        SmtpSecured          => "secured"
+        SmtpAuthenticated    => "authenticated"
+        SmtpInTransaction    => "in a transaction"
+        // The state a body is sent from: the 354 and the body go out
+        // inside one `send_data` call, so a session can only be caught
+        // here if a caller builds one — which `smtp_api_tests.nv`
+        // does, and no conversation does.
+        SmtpSendingData      => "sending the body"
+        SmtpClosed           => "closed"
+
+// Whether a session is where the greeting is still the thing to read.
+fn awaiting_greeting(state: SmtpSessionState) -> Bool
+    match state
+        SmtpAwaitingGreeting => true
+        _                    => false
+
+// Whether EHLO may be sent: after the greeting and before the
+// connection is closed.
+fn may_ehlo(state: SmtpSessionState) -> Bool
+    match state
+        SmtpGreeted       => true
+        SmtpReady         => true
+        SmtpSecured       => true
+        SmtpAuthenticated => true
+        _                 => false
+
+// Whether STARTTLS may be sent: anywhere before a transaction is open.
+//
+// RFC 3207 § 4 lets a client ask for it as soon as it has connected,
+// and the second EHLO that must follow is what keeps the earlier
+// states from being a way around the capability reset.
+fn may_starttls(state: SmtpSessionState) -> Bool
+    match state
+        SmtpInTransaction => false
+        SmtpSendingData   => false
+        SmtpClosed        => false
+        _                 => true
+
+// Whether an envelope may be sent: EHLO has been answered and no
+// transaction is open.
+fn may_envelope(state: SmtpSessionState) -> Bool
+    match state
+        SmtpReady         => true
+        SmtpSecured       => true
+        SmtpAuthenticated => true
+        _                 => false
+
+// Whether DATA may be sent: a transaction is open.
+fn may_data(state: SmtpSessionState) -> Bool
+    match state
+        SmtpInTransaction => true
+        _                 => false
+
+// Whether RSET may be sent: after EHLO, and not in the middle of a
+// body.
+fn may_reset(state: SmtpSessionState) -> Bool
+    match state
+        SmtpReady         => true
+        SmtpSecured       => true
+        SmtpAuthenticated => true
+        SmtpInTransaction => true
+        _                 => false
+
+// Whether QUIT may be sent: everything but a session that has already
+// said goodbye.
+fn may_quit(state: SmtpSessionState) -> Bool
+    match state
+        SmtpClosed => false
+        _          => true
+
+// `SmtpSecured` when the transport under the session is encrypted, and
+// `SmtpReady` otherwise.
+//
+// The one place the two are told apart, so that a session never claims
+// to be encrypted by a field it set itself.
+fn secured_state(tls: Bool) -> SmtpSessionState
+    if tls
+        SmtpSecured
+    else
+        SmtpReady
+
+// The state a session returns to when a transaction ends.
+//
+// Not `SmtpAuthenticated`: a session that has closed a transaction is
+// back to what it was before one opened — EHLO answered, and encrypted
+// or not — and no field records whether AUTH happened.
+fn after_transaction(s: SmtpSession) -> SmtpSessionState
+    if s.tls
+        SmtpSecured
+    else
+        SmtpReady
+
+// The last line of a reply.
+//
+// The terminating line is the one that carries the verdict: a
+// continuation carries capability names and the line that ends one
+// carries the sentence a person is shown.
+//
+// cov: skip — a reply this package parses always has one line: the
+// codec refuses a buffer whose first line is not a code before it hands
+// one over, so the empty arm is the match being exhaustive rather than
+// a reply a server can send.
+fn last_line(r: SmtpReply) -> Str
+    let n = list.len(r.lines)
+    if n == 0
+        ""
+    else
+        r.lines[n - 1]
+
+// The prompt text a `334` carried: the challenge for CRAM-MD5, and an
+// empty string for LOGIN's two prompts and for a PLAIN the server
+// asked for again.
+fn prompt_of(r: SmtpReply) -> Str
+    str.trim(last_line(r))
+
+// Whether an I/O failure is the transport's deadline rather than a
+// break in the connection.
+//
+// The two are different verdicts for the caller: a timeout is worth
+// trying again and a broken pipe is a connection that has to be
+// remade.
+fn is_timeout(io: IoError) -> Bool
+    match io
+        IoTimedOut => true
+        _          => false
+
+// One command's bytes, or the codec's refusal.
+fn encoded(c: SmtpCommand) -> Result<Bytes, SmtpSessionError>
+    match smtpwire.encode(c)
+        Err(w)  => Err(SmtpWireRefused(w))
+        Ok(raw) => Ok(bytes.from_byte_list(raw))
+
+// Hand bytes to the transport, or report the break.
+fn write_bytes<T: SmtpTransport[e]>(t: T, data: Bytes) -> Result<Int, SmtpSessionError> [e]
+    match t.smtp_send(data)
+        Err(io) => Err(SmtpConnectionFailed(io))
+        Ok(n)   => Ok(n)
+
+// Encode one command and hand it to the transport.
+fn write_command<T: SmtpTransport[e]>(t: T, c: SmtpCommand) -> Result<Int, SmtpSessionError> [e]
+    let raw = encoded(c)!
+    write_bytes(t, raw)
+
+// The session with a new reader, a new state and the transport's own
+// answer about encryption.
+fn after(s: SmtpSession, state: SmtpSessionState, reader: SmtpReader, tls: Bool) -> SmtpSession
+    SmtpSession { state: state, options: s.options, reader: reader,
+                  capabilities: s.capabilities, tls: tls,
+                  accepted: s.accepted, refused: s.refused }
+
+// The session with its transaction closed: no accepted recipient and
+// no refusal is carried into the next one.
+fn cleared(s: SmtpSession, state: SmtpSessionState) -> SmtpSession
+    SmtpSession { state: state, options: s.options, reader: s.reader,
+                  capabilities: s.capabilities, tls: s.tls,
+                  accepted: [], refused: [] }
+
+// Read until one whole reply has arrived, or the transport gives up.
+//
+// THE LOOP IS WHAT MAKES A MULTI-LINE REPLY ONE REPLY.  `smtpwire.feed`
+// answers with a reply only when a complete one is in the buffer, and a
+// continuation line — `250-STARTTLS` — leaves it asking for more.  A
+// reader that stopped at the first line truncates every capability
+// list, which is exactly what EHLO answers.
+fn read_reply<T: SmtpTransport[e]>(s: SmtpSession, t: T, what: Str,
+                                   budget_ms: Int) -> Result<SmtpRead, SmtpSessionError> [e]
+    var session = s
+    while true
+        // A whole reply already in the reader is consumed before the
+        // socket is touched.  A server that answers a pipelined `MAIL
+        // FROM` and every `RCPT TO` in one segment leaves the later
+        // replies buffered, and a recv with nothing left to deliver
+        // blocks until the socket's deadline runs out.
+        match smtpwire.take(session.reader)
+            Err(w)   =>
+                return Err(SmtpWireRefused(w))
+            Ok(held) =>
+                match held.reply
+                    Some(r) =>
+                        let answered = after(session, session.state, held.reader,
+                                             t.smtp_is_tls())
+                        return Ok(SmtpRead { session: answered, reply: r })
+                    None    => 0
+        match t.smtp_recv(SMTP_REPLY_CHUNK)
+            Err(io)  =>
+                if is_timeout(io)
+                    // The socket's own deadline fired.  The budget
+                    // reported is the option's, which is the number
+                    // the caller set that deadline from.
+                    return Err(SmtpTimedOut(what, budget_ms))
+                return Err(SmtpConnectionFailed(io))
+            Ok(data) =>
+                if bytes.len(data) == 0
+                    // An empty answer is the peer's close: a break,
+                    // and not a timeout, so the caller rebuilds the
+                    // connection rather than waiting on it.
+                    return Err(SmtpConnectionFailed(IoBrokenPipe))
+                match smtpwire.feed(session.reader, bytes.to_byte_list(data))
+                    Err(w)  =>
+                        return Err(SmtpWireRefused(w))
+                    Ok(got) =>
+                        session = after(session, session.state, got.reader,
+                                        t.smtp_is_tls())
+                        match got.reply
+                            Some(r) =>
+                                return Ok(SmtpRead { session: session, reply: r })
+                            // A continuation line: not a reply yet.
+                            None    => 0
+
+// The refusal `require_tls` owes on a connection that is still clear.
+//
+// The question is put to the TRANSPORT and not to the session's copy
+// of the answer, because the copy is what an attacker who stripped the
+// STARTTLS would like to stay true.
+fn require_encryption<T: SmtpTransport[e]>(s: SmtpSession, t: T) -> ?SmtpSessionError [e]
+    if s.options.require_tls and not t.smtp_is_tls()
+        Some(SmtpNoStartTls)
+    else
+        None
+
+// The verdict of one refused recipient.
+fn refusal_of(recipient: Str, r: SmtpReply) -> SmtpRefusal
+    SmtpRefusal { recipient: recipient, code: r.code, enhanced: r.enhanced,
+                  text: last_line(r) }
+
+// The envelope's verdict once every reply is in: `replies[0]` is the
+// `MAIL FROM` answer and the rest are one per recipient, in the order
+// the commands went out.
+//
+// A refused recipient is an event and not an error.  The error is
+// `SmtpNoRecipientAccepted`, and it arrives only when there is nothing
+// left to deliver to.
+fn finish_envelope(s: SmtpSession, from: Str, recipients: [Str],
+                   replies: [SmtpReply]) -> Result<SmtpStepResult, SmtpSessionError>
+    let sender = replies[0]
+    if not smtpwire.is_positive(sender.code)
+        let text = last_line(sender)
+        return Err(SmtpUnexpectedReply("MAIL FROM", sender.code,
+                                       sender.enhanced, text))
+    var accepted: [Str] = []
+    var refused: [SmtpRefusal] = []
+    var events: [SmtpSessionEvent] = [SmtpSenderAccepted(from)]
+    for i in 0..list.len(recipients)
+        let reply = replies[i + 1]
+        let who = recipients[i]
+        if smtpwire.is_positive(reply.code)
+            accepted = list.push(accepted, who)
+            events = list.push(events, SmtpRecipientAccepted(who))
+        else
+            let refusal = refusal_of(who, reply)
+            refused = list.push(refused, refusal)
+            events = list.push(events, SmtpRecipientRefused(refusal))
+    if list.len(accepted) == 0
+        return Err(SmtpNoRecipientAccepted)
+    let session = SmtpSession { state: SmtpInTransaction, options: s.options,
+                                reader: s.reader, capabilities: s.capabilities,
+                                tls: s.tls, accepted: accepted,
+                                refused: refused }
+    Ok(SmtpStepResult { session: session, events: events })
+
+// The ESMTP parameters for `MAIL FROM`.
+//
+// A `SIZE` declaration only when the server announced a limit: a
+// client that declares one to a server that did not is declaring it to
+// nobody, and the number is the message's TRANSMITTED size, because
+// that is what will arrive.
+fn size_params(size: Int, limit: Int) -> [Str]
+    if limit > 0
+        ["SIZE=${size}"]
+    else
+        []
+
+// The commands a pipelined envelope sends back to back.
+fn envelope_group(from: Str, params: [Str], recipients: [Str]) -> [SmtpCommand]
+    var group: [SmtpCommand] = [SmtpMailFrom(from, params)]
+    list.append(group, list.map(recipients, r => SmtpRcptTo(r, [])))
+    group
+
+// One reply per command, in the order the commands went out.
+fn read_answers<T: SmtpTransport[e]>(s: SmtpSession, t: T, count: Int, what: Str,
+                                     budget_ms: Int) -> Result<SmtpAnswers, SmtpSessionError> [e]
+    var replies: [SmtpReply] = []
+    var session = s
+    var i = 0
+    while i < count
+        match read_reply(session, t, what, budget_ms)
+            Err(e)  =>
+                return Err(e)
+            Ok(got) =>
+                replies = list.push(replies, got.reply)
+                session = got.session
+        i = i + 1
+    Ok(SmtpAnswers { session: session, replies: replies })
+
+// The envelope sent as one group: `MAIL FROM` and every `RCPT TO` out
+// together, the replies read back in the order the commands went.
+fn pipelined_envelope<T: SmtpTransport[e]>(s: SmtpSession, t: T, from: Str, recipients: [Str],
+                                           params: [Str],
+                                           budget_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    let group = envelope_group(from, params, recipients)
+    var i = 0
+    while i < list.len(group)
+        match write_command(t, group[i])
+            Err(e) =>
+                return Err(e)
+            Ok(_)  => 0
+        i = i + 1
+    let got = read_answers(s, t, list.len(group), "the envelope", budget_ms)!
+    finish_envelope(got.session, from, recipients, got.replies)
+
+// The envelope sent one command at a time, each reply read before the
+// next command goes out.
+//
+// What a server that did not offer PIPELINING gets, and what a caller
+// that turned it off gets.
+fn sequential_envelope<T: SmtpTransport[e]>(s: SmtpSession, t: T, from: Str, recipients: [Str],
+                                            params: [Str],
+                                            budget_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    // MAIL FROM first, and its verdict before a single recipient: a
+    // server that refused the sender is about to refuse every
+    // recipient too, and one round trip is cheaper than twelve.
+    match write_command(t, SmtpMailFrom(from, params))
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    let sender = read_reply(s, t, "MAIL FROM", budget_ms)!
+    if not smtpwire.is_positive(sender.reply.code)
+        let text = last_line(sender.reply)
+        return Err(SmtpUnexpectedReply("MAIL FROM",
+                                       sender.reply.code,
+                                       sender.reply.enhanced, text))
+    sequential_recipients(sender.session, t, from, recipients,
+                          budget_ms, sender.reply)
+
+// The `RCPT TO` commands of a sequential envelope, with the `MAIL
+// FROM` reply already in hand.
+fn sequential_recipients<T: SmtpTransport[e]>(s: SmtpSession, t: T, from: Str, recipients: [Str],
+                                              budget_ms: Int,
+                                              sender: SmtpReply) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    var replies: [SmtpReply] = [sender]
+    var session = s
+    var i = 0
+    while i < list.len(recipients)
+        match write_command(t, SmtpRcptTo(recipients[i], []))
+            Err(e) =>
+                return Err(e)
+            Ok(_)  => 0
+        match read_reply(session, t, "RCPT TO", budget_ms)
+            Err(e)  =>
+                return Err(e)
+            Ok(got) =>
+                replies = list.push(replies, got.reply)
+                session = got.session
+        i = i + 1
+    finish_envelope(session, from, recipients, replies)
+
+// The envelope itself, once the message has been rendered.
+fn envelope_for<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMessage, rendered: [u8],
+                                     now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    let from = m.envelope_from
+    let recipients = smtpmsg.envelope_recipients(m)
+    let size = smtpwire.transmitted_size(rendered)
+    let limit = s.capabilities.max_size
+    if limit > 0 and size > limit
+        // Measured after the dots are doubled: a client that compared
+        // the message it was handed is refused for a message that
+        // would have fitted, and accepted for one that will not.
+        return Err(SmtpMessageTooLarge(size, limit))
+    let params = size_params(size, limit)
+    if not (s.options.pipelining and s.capabilities.pipelining)
+        return sequential_envelope(s, t, from, recipients, params,
+                                   s.options.command_timeout_ms)
+    let group = envelope_group(from, params, recipients)
+    if smtpwire.may_pipeline(group)
+        return pipelined_envelope(s, t, from, recipients, params,
+                                  s.options.command_timeout_ms)
+    // cov: skip — unreachable: the group is one `MAIL FROM` and one
+    // `RCPT TO` per recipient, both of which `smtpwire.may_pipeline`
+    // answers true for, so the guard above always returns.  The line is
+    // what a future barrier in the pipelinable list would land in.
+    sequential_envelope(s, t, from, recipients, params,
+                        s.options.command_timeout_ms)
+
+// One reply's effect on an AUTH exchange.
+//
+// A `235` ends it, a `334` asks for another line, and anything else is
+// the server refusing — which is a `SmtpAuthRejected` carrying the
+// code, so that a `454` stays distinguishable from a `535` for the
+// caller that decides whether to try again.
+fn advance_auth(a: SmtpAuthState, r: SmtpReply) -> Result<SmtpAuthAdvance, SmtpSessionError>
+    if r.code == SMTP_AUTH_OK
+        return Ok(SmtpAuthAdvance { state: a, line: None, done: true })
+    if r.code == SMTP_AUTH_PROMPT
+        match smtpauth.answer(a, prompt_of(r))
+            Err(e)   => Err(SmtpAuthFailed(e))
+            Ok(turn) =>
+                match turn.step
+                    SmtpAuthSend(text)  =>
+                        Ok(SmtpAuthAdvance { state: turn.state,
+                                             line: Some(text), done: false })
+                    // cov: skip — `SmtpAuthAwaitResult` is what a
+                    // mechanism with nothing left to send answers,
+                    // and every arm of `smtpauth.answer` answers
+                    // `SmtpAuthSend`; the arm is here because the
+                    // match has to be exhaustive.
+                    SmtpAuthAwaitResult =>
+                        Ok(SmtpAuthAdvance { state: turn.state, line: None,
+                                             done: false })
+    else
+        let text = last_line(r)
+        Err(SmtpAuthFailed(SmtpAuthRejected(r.code, text)))
+
+// The AUTH exchange: the command with whatever the mechanism has as an
+// initial response, then one line per prompt, until the server decides.
+//
+// A barrier in both directions, which is why it is a loop of its own
+// and not a group: the next line depends on the challenge that arrives
+// after the last one.
+fn auth_exchange<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMechanism, username: Str,
+                                      secret: [u8],
+                                      budget_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    let a = smtpauth.begin(m, username, secret)
+    let name = smtpauth.mechanism_name(m)
+    let initial = smtpauth.initial_response(a)
+    match write_command(t, SmtpAuth(name, initial))
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    var state = a
+    var session = s
+    while true
+        match read_reply(session, t, "AUTH", budget_ms)
+            Err(e)  =>
+                return Err(e)
+            Ok(got) =>
+                session = got.session
+                match advance_auth(state, got.reply)
+                    Err(e)   =>
+                        return Err(e)
+                    Ok(move) =>
+                        state = move.state
+                        if move.done
+                            let signed_in = SmtpSession { state: SmtpAuthenticated,
+                                                          options: session.options,
+                                                          reader: session.reader,
+                                                          capabilities: session.capabilities,
+                                                          tls: session.tls,
+                                                          accepted: session.accepted,
+                                                          refused: session.refused }
+                            return Ok(SmtpStepResult { session: signed_in,
+                                                       events: [SmtpAuthenticatedAs(username)] })
+                        match move.line
+                            // cov: skip — unreachable: a turn that
+                            // carries no line is `SmtpAuthAwaitResult`,
+                            // which every arm of `smtpauth.answer`
+                            // never answers — see the marker on that
+                            // arm in `advance_auth`.
+                            None       => 0
+                            Some(line) =>
+                                match write_command(t, SmtpAuthContinue(line))
+                                    Err(e) =>
+                                        return Err(e)
+                                    Ok(_)  => 0
+
+// DATA, the body, and the longer wait for the verdict.
+fn data_exchange<T: SmtpTransport[e]>(s: SmtpSession, t: T,
+                                      rendered: [u8]) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    match write_command(t, SmtpData)
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    let go = read_reply(s, t, "DATA", s.options.command_timeout_ms)!
+    if go.reply.code != SMTP_DATA_GO
+        let refused = last_line(go.reply)
+        return Err(SmtpUnexpectedReply("DATA", go.reply.code,
+                                       go.reply.enhanced, refused))
+    match smtpwire.data_body(rendered)
+        // cov: skip — unreachable: `data_body` refuses a line
+        // longer than the ceiling, and the renderer this package
+        // hands it folds headers to 998 bytes and wraps leaves at
+        // 78 (base64 at 76), so no line it can produce is over
+        // the wire codec's limit.
+        Err(w)          => Err(SmtpWireRefused(w))
+        Ok(transmitted) =>
+            send_body(go.session, t, transmitted)
+
+// The body and the reply that follows it.
+//
+// The budget is the ten-minute one: the reply after the final `.` is
+// where the server does the virus scan, the spam scoring and the queue
+// write, and a client that gave up on it in five minutes loses
+// messages that were about to be accepted.
+fn send_body<T: SmtpTransport[e]>(s: SmtpSession, t: T,
+                                  transmitted: [u8]) -> Result<SmtpStepResult, SmtpSessionError> [e]
+    let _ = write_bytes(t, bytes.from_byte_list(transmitted))!
+    let got = read_reply(s, t, "the final dot", s.options.data_timeout_ms)!
+    if not smtpwire.is_positive(got.reply.code)
+        let refused = last_line(got.reply)
+        return Err(SmtpUnexpectedReply("the final dot",
+                                       got.reply.code,
+                                       got.reply.enhanced,
+                                       refused))
+    let queued = last_line(got.reply)
+    let session = cleared(got.session,
+                          after_transaction(got.session))
+    Ok(SmtpStepResult { session: session,
+                        events: [SmtpMessageAccepted(queued)] })
+
+// ── the session ──────────────────────────────────────────────────────
+
 // The default options: an EHLO domain of `localhost`, TLS required,
 // safe authentication required, pipelining on, and RFC 5321's
 // timeouts.
@@ -143,7 +701,14 @@ pub struct SmtpStepResult
 //     println("${smtpsend.default_options().require_tls}")
 // ```
 pub fn default_options() -> SmtpSessionOptions []
-    todo("smtp-nv.smtpsend.default_options")
+    // The reply ceilings are `smtpwire`'s own: 1000 bytes is RFC 5321
+    // § 4.5.3.1.6's line and 64 is the count that module puts on one
+    // reply.  An option is allowed to be lower; a `reader_with` built
+    // from them is what `session` hands the reader.
+    SmtpSessionOptions { ehlo_domain: "localhost", require_tls: true,
+                         require_safe_auth: true, pipelining: true,
+                         command_timeout_ms: 300000, data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX, max_reply_lines: 64 }
 
 // The EHLO domain this client names.
 //
@@ -155,7 +720,13 @@ pub fn default_options() -> SmtpSessionOptions []
 //     println(o.ehlo_domain)
 // ```
 pub fn with_ehlo_domain(o: SmtpSessionOptions, domain: Str) -> SmtpSessionOptions []
-    todo("smtp-nv.smtpsend.with_ehlo_domain")
+    SmtpSessionOptions { ehlo_domain: domain, require_tls: o.require_tls,
+                         require_safe_auth: o.require_safe_auth,
+                         pipelining: o.pipelining,
+                         command_timeout_ms: o.command_timeout_ms,
+                         data_timeout_ms: o.data_timeout_ms,
+                         max_line: o.max_line,
+                         max_reply_lines: o.max_reply_lines }
 
 // Allow a cleartext connection, and a mechanism that sends the
 // password over one.
@@ -173,7 +744,12 @@ pub fn with_ehlo_domain(o: SmtpSessionOptions, domain: Str) -> SmtpSessionOption
 //     println("${o.require_tls}")
 // ```
 pub fn allow_cleartext(o: SmtpSessionOptions) -> SmtpSessionOptions []
-    todo("smtp-nv.smtpsend.allow_cleartext")
+    SmtpSessionOptions { ehlo_domain: o.ehlo_domain, require_tls: false,
+                         require_safe_auth: false, pipelining: o.pipelining,
+                         command_timeout_ms: o.command_timeout_ms,
+                         data_timeout_ms: o.data_timeout_ms,
+                         max_line: o.max_line,
+                         max_reply_lines: o.max_reply_lines }
 
 // A session that has not yet read the server's greeting.
 //
@@ -185,7 +761,10 @@ pub fn allow_cleartext(o: SmtpSessionOptions) -> SmtpSessionOptions []
 //     println("${s.tls}")
 // ```
 pub fn session(o: SmtpSessionOptions) -> SmtpSession []
-    todo("smtp-nv.smtpsend.session")
+    SmtpSession { state: SmtpAwaitingGreeting, options: o,
+                  reader: smtpwire.reader_with(o.max_line, o.max_reply_lines),
+                  capabilities: smtpwire.no_capabilities(), tls: false,
+                  accepted: [], refused: [] }
 
 // Where the session is.
 //
@@ -198,7 +777,7 @@ pub fn session(o: SmtpSessionOptions) -> SmtpSession []
 //         _                    => println("further on")
 // ```
 pub fn state_of(s: SmtpSession) -> SmtpSessionState []
-    todo("smtp-nv.smtpsend.state_of")
+    s.state
 
 // What the server announced — after the upgrade, when there was one.
 //
@@ -213,12 +792,25 @@ pub fn state_of(s: SmtpSession) -> SmtpSessionState []
 //     println("${c.starttls}")
 // ```
 pub fn capabilities_of(s: SmtpSession) -> SmtpCapabilities []
-    todo("smtp-nv.smtpsend.capabilities_of")
+    s.capabilities
 
 // A monotonic millisecond reading.
 //
 // The one function in this package that reads a clock, and the only
 // `[time]` row in it.
+//
+// TODAY IT IS INERT, AND THE DEADLINE IS THE TRANSPORT'S.  A step's
+// effect row is the transport's own, so no body here can call
+// `time.ticks()`: what a session enforces is the budget the options
+// declare — `command_timeout_ms`, and `data_timeout_ms` for the reply
+// after DATA's final dot — and what fires it is the socket's own
+// receive deadline, which the caller sets from those same two numbers.
+// A transport that answers `Err(IoTimedOut)` becomes
+// `SmtpTimedOut(command, budget)` with the declared budget, which is
+// what makes a timeout a table rather than an integration run.  The
+// argument stays in the step signatures because it is the reading a
+// session would need to measure a wait itself, and a later field could
+// use it; today it is not consulted.
 //
 // ```novo
 // use smtpsend
@@ -227,7 +819,7 @@ pub fn capabilities_of(s: SmtpSession) -> SmtpCapabilities []
 //     println("${smtpsend.now_ms() >= 0}")
 // ```
 pub fn now_ms() -> Int [time]
-    todo("smtp-nv.smtpsend.now_ms")
+    time.ticks()
 
 // Read the server's opening greeting.
 //
@@ -244,7 +836,19 @@ pub fn now_ms() -> Int [time]
 // ```
 pub fn read_greeting<T: SmtpTransport[e]>(s: SmtpSession, t: T,
                                           now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.read_greeting")
+    if not awaiting_greeting(s.state)
+        return Err(SmtpWrongState("the greeting", state_name(s.state)))
+    let got = read_reply(s, t, "the greeting", s.options.command_timeout_ms)!
+    if not smtpwire.is_positive(got.reply.code)
+        let refused = last_line(got.reply)
+        return Err(SmtpUnexpectedReply("the greeting",
+                                       got.reply.code,
+                                       got.reply.enhanced, refused))
+    let greeting = last_line(got.reply)
+    let session = after(got.session, SmtpGreeted, got.session.reader,
+                        got.session.tls)
+    Ok(SmtpStepResult { session: session,
+                        events: [SmtpGreetingRead(greeting)] })
 
 // Send EHLO and read the capability list.
 //
@@ -260,7 +864,30 @@ pub fn read_greeting<T: SmtpTransport[e]>(s: SmtpSession, t: T,
 // ```
 pub fn ehlo<T: SmtpTransport[e]>(s: SmtpSession, t: T,
                                  now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.ehlo")
+    if not may_ehlo(s.state)
+        return Err(SmtpWrongState("EHLO", state_name(s.state)))
+    match write_command(t, SmtpEhlo(s.options.ehlo_domain))
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    let got = read_reply(s, t, "EHLO", s.options.command_timeout_ms)!
+    if not smtpwire.is_positive(got.reply.code)
+        let refused = last_line(got.reply)
+        return Err(SmtpUnexpectedReply("EHLO", got.reply.code,
+                                       got.reply.enhanced, refused))
+    // One call, and every continuation line is already in it:
+    // a list read one line at a time is a list with STARTTLS
+    // and AUTH missing.
+    let caps = smtpwire.capabilities_of(got.reply)
+    let session = SmtpSession { state: secured_state(got.session.tls),
+                                options: got.session.options,
+                                reader: got.session.reader,
+                                capabilities: caps,
+                                tls: got.session.tls,
+                                accepted: got.session.accepted,
+                                refused: got.session.refused }
+    Ok(SmtpStepResult { session: session,
+                        events: [SmtpCapabilitiesRead(caps)] })
 
 // Send STARTTLS, upgrade the transport, and **discard everything the
 // server said before it**.
@@ -290,7 +917,38 @@ pub fn ehlo<T: SmtpTransport[e]>(s: SmtpSession, t: T,
 // ```
 pub fn starttls<T: SmtpTransport[e]>(s: SmtpSession, t: T, hostname: Str,
                                      now_ms: Int) -> Result<SmtpUpgrade, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.starttls")
+    if not may_starttls(s.state)
+        return Err(SmtpWrongState("STARTTLS", state_name(s.state)))
+    match write_command(t, SmtpStartTls)
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    let got = read_reply(s, t, "STARTTLS", s.options.command_timeout_ms)!
+    if not smtpwire.is_positive(got.reply.code)
+        let refused = last_line(got.reply)
+        return Err(SmtpUnexpectedReply("STARTTLS", got.reply.code,
+                                       got.reply.enhanced, refused))
+    // THE INJECTION CHECK, and it is a byte count: anything
+    // the server sent after its `220` and before the handshake
+    // is in this buffer, and a client that carried it into the
+    // TLS session would answer its own client's commands with
+    // the attacker's words.
+    let waiting = smtpwire.pending_len(got.session.reader)
+    if waiting > 0
+        return Err(SmtpPipelinedAfterStartTls(waiting))
+    match t.smtp_upgrade(hostname)
+        Err(io)   => Err(SmtpConnectionFailed(io))
+        Ok(inner) =>
+            let fresh = smtpwire.reader_with(s.options.max_line,
+                                             s.options.max_reply_lines)
+            let session = SmtpSession { state: SmtpGreeted,
+                                        options: s.options,
+                                        reader: fresh,
+                                        capabilities: smtpwire.no_capabilities(),
+                                        tls: true,
+                                        accepted: [],
+                                        refused: [] }
+            Ok(SmtpUpgrade { session: session, transport: inner })
 
 // A session that has been upgraded, and the transport that replaced
 // the old one.
@@ -313,7 +971,21 @@ pub struct SmtpUpgrade
 // ```
 pub fn authenticate<T: SmtpTransport[e]>(s: SmtpSession, t: T, username: Str, secret: [u8],
                                          now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.authenticate")
+    if not may_envelope(s.state)
+        return Err(SmtpWrongState("AUTH", state_name(s.state)))
+    match require_encryption(s, t)
+        Some(e) =>
+            return Err(e)
+        None    => 0
+    // `require_safe_auth` is what decides whether the preference order
+    // is asked to consider the mechanisms that put the password on the
+    // wire: with it off, the caller has said a cleartext PLAIN is one
+    // it means.
+    let safe_only = t.smtp_is_tls() or not s.options.require_safe_auth
+    match smtpauth.best_mechanism(s.capabilities.auth_mechanisms, safe_only)
+        None    => Err(SmtpNoSafeMechanism(s.capabilities.auth_mechanisms))
+        Some(m) => auth_exchange(s, t, m, username, secret,
+                                 s.options.command_timeout_ms)
 
 // Authenticate with a mechanism the caller chose.
 //
@@ -331,7 +1003,16 @@ pub fn authenticate<T: SmtpTransport[e]>(s: SmtpSession, t: T, username: Str, se
 pub fn authenticate_with<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMechanism, username: Str,
                                               secret: [u8],
                                               now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.authenticate_with")
+    if not may_envelope(s.state)
+        return Err(SmtpWrongState("AUTH", state_name(s.state)))
+    match require_encryption(s, t)
+        Some(e) =>
+            return Err(e)
+        None    => 0
+    if s.options.require_safe_auth and not t.smtp_is_tls()
+            and not smtpauth.is_safe_without_tls(m)
+        return Err(SmtpNoSafeMechanism(s.capabilities.auth_mechanisms))
+    auth_exchange(s, t, m, username, secret, s.options.command_timeout_ms)
 
 // Send the envelope: `MAIL FROM` and one `RCPT TO` per recipient,
 // pipelined where the server offered it.
@@ -350,7 +1031,11 @@ pub fn authenticate_with<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMecha
 // ```
 pub fn send_envelope<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMessage,
                                           now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.send_envelope")
+    if not may_envelope(s.state)
+        return Err(SmtpWrongState("MAIL FROM", state_name(s.state)))
+    match smtpmsg.render(m)
+        Err(e)       => Err(SmtpMessageRefused(e))
+        Ok(rendered) => envelope_for(s, t, m, rendered, now_ms)
 
 // Send `DATA`, the rendered message with its dots stuffed, and the
 // terminator.
@@ -370,7 +1055,11 @@ pub fn send_envelope<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMessage,
 // ```
 pub fn send_data<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMessage,
                                       now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.send_data")
+    if not may_data(s.state)
+        return Err(SmtpWrongState("DATA", state_name(s.state)))
+    match smtpmsg.render(m)
+        Err(e)       => Err(SmtpMessageRefused(e))
+        Ok(rendered) => data_exchange(s, t, rendered)
 
 // Abandon the open transaction and keep the session.
 //
@@ -388,7 +1077,19 @@ pub fn send_data<T: SmtpTransport[e]>(s: SmtpSession, t: T, m: SmtpMessage,
 // ```
 pub fn reset<T: SmtpTransport[e]>(s: SmtpSession, t: T,
                                   now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.reset")
+    if not may_reset(s.state)
+        return Err(SmtpWrongState("RSET", state_name(s.state)))
+    match write_command(t, SmtpRset)
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    let got = read_reply(s, t, "RSET", s.options.command_timeout_ms)!
+    if not smtpwire.is_positive(got.reply.code)
+        let refused = last_line(got.reply)
+        return Err(SmtpUnexpectedReply("RSET", got.reply.code,
+                                       got.reply.enhanced, refused))
+    let session = cleared(got.session, after_transaction(got.session))
+    Ok(SmtpStepResult { session: session, events: [] })
 
 // Send `QUIT` and close.
 //
@@ -404,7 +1105,18 @@ pub fn reset<T: SmtpTransport[e]>(s: SmtpSession, t: T,
 // ```
 pub fn quit<T: SmtpTransport[e]>(s: SmtpSession, t: T,
                                  now_ms: Int) -> Result<SmtpStepResult, SmtpSessionError> [e]
-    todo("smtp-nv.smtpsend.quit")
+    if not may_quit(s.state)
+        return Err(SmtpWrongState("QUIT", state_name(s.state)))
+    match write_command(t, SmtpQuit)
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => 0
+    // The `221` is not read: the server closes when it has sent it,
+    // and a client that waited for it holds a socket open on a peer
+    // that has stopped talking.
+    let _ = t.smtp_close()
+    let session = after(s, SmtpClosed, s.reader, t.smtp_is_tls())
+    Ok(SmtpStepResult { session: session, events: [] })
 
 // The recipients the server accepted in the open transaction.
 //
@@ -417,7 +1129,9 @@ pub fn quit<T: SmtpTransport[e]>(s: SmtpSession, t: T,
 //     println("${n}")
 // ```
 pub fn accepted_of(s: SmtpSession) -> [Str] []
-    todo("smtp-nv.smtpsend.accepted_of")
+    // A copy: a caller that sorted or truncated the answer would
+    // otherwise be editing the session it came from.
+    s.accepted[:]
 
 // The recipients it refused, with the reply that refused each.
 //
@@ -435,7 +1149,8 @@ pub fn accepted_of(s: SmtpSession) -> [Str] []
 //     println("${n}")
 // ```
 pub fn refused_of(s: SmtpSession) -> [SmtpRefusal] []
-    todo("smtp-nv.smtpsend.refused_of")
+    // The same copy, for the same reason.
+    s.refused[:]
 
 // Whether the transport under this session is encrypted.
 //
@@ -446,7 +1161,7 @@ pub fn refused_of(s: SmtpSession) -> [SmtpRefusal] []
 //     println("${smtpsend.is_encrypted(smtpsend.session(smtpsend.default_options()))}")
 // ```
 pub fn is_encrypted(s: SmtpSession) -> Bool []
-    todo("smtp-nv.smtpsend.is_encrypted")
+    s.tls
 
 // Why a session could not continue.
 pub enum SmtpSessionError
@@ -483,6 +1198,21 @@ pub enum SmtpSessionError
     // A command issued in a state that does not allow it.
     SmtpWrongState(command: Str, state: Str)
 
+// The one line an unexpected reply becomes.
+fn unexpected_message(command: Str, code: Int, enhanced: Str, text: Str) -> Str
+    if str.len(enhanced) == 0
+        "the server answered ${command} with ${code}: ${text}"
+    else
+        "the server answered ${command} with ${code} ${enhanced}: ${text}"
+
+// The one line a refusal of the client's own becomes.
+fn no_mechanism_message(offered: [Str]) -> Str
+    let named = list.join(offered, " ")
+    if str.len(named) == 0
+        "the server offered no AUTH mechanism at all"
+    else
+        "every mechanism the server offered puts the password on a cleartext wire: ${named}"
+
 // The one-line reading, for a log or a person.
 //
 // ```novo
@@ -494,7 +1224,31 @@ pub enum SmtpSessionError
 // ```
 impl Error for SmtpSessionError
     fn message(self) -> Str
-        todo("smtp-nv.smtpsend.SessionError.message")
+        match self
+            SmtpConnectionFailed(cause)                        =>
+                "the connection failed: ${cause.message()}"
+            SmtpWireRefused(cause)                             =>
+                "the wire codec refused what arrived: ${cause.message()}"
+            SmtpMessageRefused(cause)                          =>
+                "the message could not be rendered: ${cause.message()}"
+            SmtpAuthFailed(cause)                              =>
+                "the exchange failed: ${cause.message()}"
+            SmtpUnexpectedReply(command, code, enhanced, text) =>
+                unexpected_message(command, code, enhanced, text)
+            SmtpNoStartTls                                     =>
+                "no STARTTLS, and this session requires TLS"
+            SmtpPipelinedAfterStartTls(bytes_waiting)          =>
+                "${bytes_waiting} bytes arrived between the STARTTLS reply and the handshake, which is the injection a client must refuse"
+            SmtpNoSafeMechanism(offered)                       =>
+                no_mechanism_message(offered)
+            SmtpNoRecipientAccepted                            =>
+                "every recipient was refused and nothing was sent"
+            SmtpMessageTooLarge(size, limit)                   =>
+                "the message is ${size} bytes on the wire and the server announced a limit of ${limit}"
+            SmtpTimedOut(command, waited_ms)                   =>
+                "${command} did not answer within ${waited_ms} ms"
+            SmtpWrongState(command, state)                     =>
+                "a session that is ${state} cannot send ${command}"
 
 // True when this failure is worth trying again later.
 //
@@ -510,4 +1264,28 @@ impl Error for SmtpSessionError
 //     println("${smtpsend.is_temporary(SmtpNoStartTls)}")
 // ```
 pub fn is_temporary(e: SmtpSessionError) -> Bool []
-    todo("smtp-nv.smtpsend.is_temporary")
+    match e
+        // A connection that dropped is the one failure that is
+        // certainly worth remaking, and the caller decides when.
+        SmtpConnectionFailed(_)            => true
+        // The peer may simply have been busy.
+        SmtpTimedOut(_, _)                 => true
+        // The class of the code the server sent, and nothing else:
+        // this is the whole of the 4yz/5yz distinction.
+        SmtpUnexpectedReply(_, code, _, _) => smtpwire.is_temporary(code)
+        SmtpAuthFailed(cause)              =>
+            match cause
+                SmtpAuthRejected(code, _) => smtpwire.is_temporary(code)
+                // A malformed challenge and a mechanism with no
+                // answer left are this client's own failures, and
+                // asking again gets the same answer.
+                _                         => false
+        SmtpWireRefused(_)                 => false
+        SmtpMessageRefused(_)              => false
+        SmtpNoStartTls                     => false
+        // An injection is not a transient fault.
+        SmtpPipelinedAfterStartTls(_)      => false
+        SmtpNoSafeMechanism(_)             => false
+        SmtpNoRecipientAccepted            => false
+        SmtpMessageTooLarge(_, _)          => false
+        SmtpWrongState(_, _)               => false

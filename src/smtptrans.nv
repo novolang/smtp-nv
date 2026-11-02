@@ -1,8 +1,6 @@
 // smtptrans.nv — the transport, and the one method that makes STARTTLS
 // expressible.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `SmtpTransport[e]` HAS A METHOD NO OTHER TRANSPORT IN THIS LANE HAS:
 // `smtp_upgrade`.  STARTTLS is not a second connection — it is the
 // SAME TCP connection becoming a TLS one after a command, with the
@@ -62,6 +60,24 @@ pub struct SmtpTls
     conn: Int
     hostname: Str
 
+// ── the one upgrade the standard library cannot supply ───────────────
+
+// How the STARTTLS upgrade reports the primitive `std.tls` does not
+// carry.
+//
+// `tls.accept` completes the SERVER half on a socket `net.accept`
+// returned, and `tls.connect` opens its own socket; there is no client
+// handshake over a socket the caller already holds, which is the only
+// shape STARTTLS has.  A refusal naming the gap, rather than a
+// handshake improvised out of `tls.accept`, which would block forever
+// waiting for a ClientHello this side is the one that sends.
+//
+// The package's `CHANGELOG.md` records it under `### Known`.
+fn no_client_handshake(hostname: Str) -> Str
+    "STARTTLS to " + hostname + " is not available: std.tls has no client handshake over an already-open socket"
+
+// ── dialling ─────────────────────────────────────────────────────────
+
 // Open a plain connection to a submission server.
 //
 // `[io, net]`, which is `std.net`'s own row.  What follows is EHLO,
@@ -74,7 +90,13 @@ pub struct SmtpTls
 //     println("${smtpwire.SMTP_SUBMISSION_PORT}")
 // ```
 pub fn dial_tcp(host: Str, port: Int) -> Result<SmtpTcp, IoError> [io, net]
-    todo("smtp-nv.smtptrans.dial_tcp")
+    // Bound before the match, because a `+` join written inside a match
+    // arm leaks its cell whether or not the arm runs —
+    // `language/a-join-in-a-match-arm-is-leaked-even-when-the-arm-is-not-taken`.
+    let target = "no connection to " + host
+    match TcpStream.connect(host, port)
+        Some(stream) => Ok(SmtpTcp { stream: stream })
+        None         => Err(IoOther(target))
 
 // Open an implicit-TLS connection — TLS from the first byte, with no
 // STARTTLS at all.
@@ -105,7 +127,30 @@ pub fn dial_tcp(host: Str, port: Int) -> Result<SmtpTcp, IoError> [io, net]
 //     println("${smtpwire.SMTP_SUBMISSIONS_PORT}")
 // ```
 pub fn dial_tls(host: Str, port: Int, cfg: TlsConfig) -> Result<SmtpTls, IoError> [net]
-    todo("smtp-nv.smtptrans.dial_tls")
+    // Bound before the match for the same reason as `dial_tcp`'s: a `+`
+    // join written inside a match arm leaks its cell whether or not the
+    // arm runs.
+    let silent = "no TLS connection to " + host
+    match tls.connect(host, port, cfg)
+        // cov: skip — a completed handshake needs a peer holding a
+        // certificate and its private key, which this package ships no
+        // fixture for; `dial_tls` is otherwise covered by the
+        // refused-port case in `smtpsend_tests.nv`.
+        Some(conn) => Ok(SmtpTls { conn: conn, hostname: host })
+        None       =>
+            // `tls.last_error` is the only diagnostic a failed
+            // handshake leaves — a verification failure and a refused
+            // port are both `None` here otherwise.
+            let why = tls.last_error()
+            if str.len(why) == 0
+                // cov: skip — defensive: every failure `tls.connect`
+                // can report leaves a diagnostic (measured for a
+                // refused port, a bad host name and a port of 0), so
+                // this arm is the one a future silent failure would
+                // land in and nothing measured reaches it.
+                Err(IoOther(silent))
+            else
+                Err(IoOther(why))
 
 // A client-side TLS configuration for a hostname, with peer
 // verification on.
@@ -124,7 +169,7 @@ pub fn dial_tls(host: Str, port: Int, cfg: TlsConfig) -> Result<SmtpTls, IoError
 //     println("${smtpwire.SMTP_SUBMISSIONS_PORT}")
 // ```
 pub fn tls_for(hostname: Str) -> TlsConfig []
-    todo("smtp-nv.smtptrans.tls_for")
+    tls.config_for_client(hostname)
 
 // The TcpStream inside, for a caller that has to set a socket option
 // this package does not wrap.
@@ -136,7 +181,7 @@ pub fn tls_for(hostname: Str) -> TlsConfig []
 //     println("${smtpwire.SMTP_PORT}")
 // ```
 pub fn stream_of(t: SmtpTcp) -> TcpStream []
-    todo("smtp-nv.smtptrans.stream_of")
+    t.stream
 
 // SMTP over a plain TCP socket.
 //
@@ -151,19 +196,39 @@ pub fn stream_of(t: SmtpTcp) -> TcpStream []
 // ```
 impl SmtpTransport[io, net] for SmtpTcp
     fn smtp_send(self, data: Bytes) -> Result<Int, IoError> [io, net]
-        todo("smtp-nv.smtptrans.SmtpTcp.smtp_send")
+        // `send_bytes` loops until the whole slice is out, so the
+        // answer is all of it or a broken pipe.  There is no short
+        // write to report and no partial-send bookkeeping to do here.
+        if self.stream.send_bytes(data)
+            Ok(bytes.len(data))
+        else
+            Err(IoBrokenPipe)
 
     fn smtp_recv(self, max: Int) -> Result<Bytes, IoError> [io, net]
-        todo("smtp-nv.smtptrans.SmtpTcp.smtp_recv")
+        match self.stream.recv_bytes(max)
+            Some(d) => Ok(d)
+            None    =>
+                if net.recv_would_block()
+                    // The socket has a receive timeout and it fired.
+                    // The connection is fine; the caller reads again.
+                    Err(IoTimedOut)
+                else
+                    // The peer closed.  The runtime collapses a close
+                    // and a socket error into the same `None`, and
+                    // `TcpStream.read` treats both as end of stream,
+                    // which is the contract this method keeps.
+                    Ok(bytes.from_str(""))
 
     fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError> [io, net]
-        todo("smtp-nv.smtptrans.SmtpTcp.smtp_upgrade")
+        let why = no_client_handshake(hostname)
+        Err(IoOther(why))
 
     fn smtp_is_tls(self) -> Bool
-        todo("smtp-nv.smtptrans.SmtpTcp.smtp_is_tls")
+        false
 
     fn smtp_close(self) -> ?IoError [io, net]
-        todo("smtp-nv.smtptrans.SmtpTcp.smtp_close")
+        self.stream.close()
+        None
 
 // SMTP over TLS.
 //
@@ -181,17 +246,59 @@ impl SmtpTransport[io, net] for SmtpTcp
 //         Err(_) => nothing()
 // ```
 impl SmtpTransport[net] for SmtpTls
+    // cov: skip — an `SmtpTls` is only ever built by a completed TLS
+    // handshake with a peer holding a certificate and its private key,
+    // which this package ships no fixture for; the body is the same
+    // shape as `SmtpTcp`'s, which `smtp_edge_tests.nv` covers over a
+    // loopback socket.
     fn smtp_send(self, data: Bytes) -> Result<Int, IoError> [net]
-        todo("smtp-nv.smtptrans.SmtpTls.smtp_send")
+        if tls.send(self.conn, data)
+            Ok(bytes.len(data))
+        else
+            Err(IoBrokenPipe)
 
+    // cov: skip — an `SmtpTls` is only ever built by a completed TLS
+    // handshake with a peer holding a certificate and its private key,
+    // which this package ships no fixture for; the body is the same
+    // shape as `SmtpTcp`'s, which `smtp_edge_tests.nv` covers over a
+    // loopback socket.
     fn smtp_recv(self, max: Int) -> Result<Bytes, IoError> [net]
-        todo("smtp-nv.smtptrans.SmtpTls.smtp_recv")
+        match tls.recv(self.conn, max)
+            Some(d) => Ok(d)
+            None    =>
+                let why = tls.last_error()
+                if str.len(why) == 0
+                    // A call that succeeded and produced no bytes is
+                    // the peer's close.  `tls.recv` reports an empty
+                    // read as `None` and clears the error string on
+                    // success, so an empty string here is the one case
+                    // that means end of stream.
+                    Ok(bytes.from_str(""))
+                else
+                    Err(IoOther(why))
 
+    // cov: skip — an `SmtpTls` is only ever built by a completed TLS
+    // handshake with a peer holding a certificate and its private key,
+    // which this package ships no fixture for; the refusal itself needs
+    // no peer, but nothing in this package can build an `SmtpTls` to
+    // ask.
     fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError> [net]
-        todo("smtp-nv.smtptrans.SmtpTls.smtp_upgrade")
+        // Bound before the answer, and not joined inside an arm.
+        let why = "the connection to " + hostname + " is already encrypted"
+        Err(IoOther(why))
 
+    // cov: skip — an `SmtpTls` is only ever built by a completed TLS
+    // handshake with a peer holding a certificate and its private key,
+    // which this package ships no fixture for.
     fn smtp_is_tls(self) -> Bool
-        todo("smtp-nv.smtptrans.SmtpTls.smtp_is_tls")
+        true
 
+    // cov: skip — an `SmtpTls` is only ever built by a completed TLS
+    // handshake with a peer holding a certificate and its private key,
+    // which this package ships no fixture for.
     fn smtp_close(self) -> ?IoError [net]
-        todo("smtp-nv.smtptrans.SmtpTls.smtp_close")
+        // A clean shutdown alert and the socket, in one call.  There is
+        // nothing left for this method to report that `tls.last_error`
+        // would still be holding.
+        tls.close(self.conn)
+        None

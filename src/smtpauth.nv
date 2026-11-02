@@ -1,13 +1,11 @@
 // smtpauth.nv — the three mechanisms, as arithmetic.  Every row here
 // is `[]`.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A MECHANISM IS A FUNCTION FROM A CHALLENGE TO A RESPONSE, and
 // writing it that way is what makes it testable: RFC 2195's own
 // CRAM-MD5 example — the challenge, the shared secret and the exact
 // hex digest it produces — is an assertion in
-// `tests/smtpauth_tests.nv`, and a mechanism that reached for a socket
+// `tests/smtpwire_tests.nv`, and a mechanism that reached for a socket
 // or a clock could not have been checked against it.
 //
 // THE ORDER `best_mechanism` PREFERS IS NOT THE ORDER OF STRENGTH.
@@ -24,6 +22,9 @@
 // encryption.  `is_safe_without_tls` answers that question with the
 // mechanism as its only argument, and `smtpsend` refuses rather than
 // asking, unless the caller has said it means it.
+
+use base64
+use hashing
 
 // The mechanisms this package speaks.
 pub enum SmtpMechanism
@@ -62,6 +63,106 @@ pub struct SmtpAuthState
     step: Int
     done: Bool
 
+// ── the arithmetic both halves are built from ────────────────────────
+
+// The bytes of `s` as the list `Bytes` helpers take.
+fn bytes_of(s: Str) -> [u8]
+    var out: [u8] = list.map(list.range(0, str.len(s)), i => str.byte_at_or(s, i, 0) as u8)
+    out
+
+// `xs` and `ys` as one list, in that order.
+fn cat(xs: [u8], ys: [u8]) -> [u8]
+    var out: [u8] = list.map(xs, x => x)
+    list.append(out, list.map(ys, y => y))
+    out
+
+// A byte string as the base64 text every mechanism sends.
+fn base64_of(raw: [u8]) -> Str
+    base64.encode(bytes.from_byte_list(raw), B64Standard, B64Padded)
+
+// Whether a capability list offers a mechanism, whatever case the
+// server spelled it in.
+fn offers(offered: [Str], name: Str) -> Bool
+    var i = 0
+    while i < list.len(offered)
+        if str.upper(str.trim(offered[i])) == name
+            return true
+        i = i + 1
+    false
+
+// A NUL in a credential, which a server reads as the end of that field
+// and the beginning of the next.
+fn nul_fault(what: Str, value: Str) -> ?SmtpAuthError
+    for i in 0..str.len(value)
+        if str.byte_at_or(value, i, 0) == 0
+            return Some(SmtpNulInCredential(what))
+    None
+
+// The state after one more prompt answered.
+fn advanced(a: SmtpAuthState, done: Bool) -> SmtpAuthState
+    SmtpAuthState { mechanism: a.mechanism, username: a.username,
+                    secret: a.secret, step: a.step + 1, done: done }
+
+// The PLAIN payload: the authorization identity, the username and the
+// secret, NUL between.
+//
+// Three fields and not four: an empty authorization identity still
+// needs its NUL, which is the byte a naive implementation leaves out,
+// and the two fields a server then reads are the wrong two.
+fn plain_payload(authzid: Str, username: Str, secret: [u8]) -> [u8]
+    var out: [u8] = []
+    out = cat(out, bytes_of(authzid))
+    out = list.push(out, 0 as u8)
+    out = cat(out, bytes_of(username))
+    out = list.push(out, 0 as u8)
+    cat(out, secret)
+
+// `user <hex digest>`, the line CRAM-MD5 base64s.
+fn cram_line(username: Str, digest: Bytes) -> [u8]
+    var out: [u8] = []
+    out = cat(out, bytes_of(username))
+    out = list.push(out, 32 as u8)
+    cat(out, bytes_of(bytes.to_hex(digest)))
+
+// The one answer PLAIN has.
+//
+// A prompt after the command already carried the credentials is the
+// server asking again, and the RFC's answer is to send the same
+// response — a client that invented a second one would be sending
+// something the server cannot verify.
+fn answer_plain(a: SmtpAuthState) -> Result<SmtpAuthTurn, SmtpAuthError>
+    if a.step > 0
+        return Err(SmtpUnexpectedPrompt(a.step))
+    let line = base64_of(plain_payload("", a.username, a.secret))
+    Ok(SmtpAuthTurn { state: advanced(a, true), step: SmtpAuthSend(line) })
+
+// LOGIN's two prompts: the username, then the password.
+fn answer_login(a: SmtpAuthState) -> Result<SmtpAuthTurn, SmtpAuthError>
+    if a.step == 0
+        let line = base64_of(bytes_of(a.username))
+        return Ok(SmtpAuthTurn { state: advanced(a, false), step: SmtpAuthSend(line) })
+    if a.step == 1
+        let line = base64_of(a.secret)
+        return Ok(SmtpAuthTurn { state: advanced(a, true), step: SmtpAuthSend(line) })
+    Err(SmtpUnexpectedPrompt(a.step))
+
+// CRAM-MD5's one prompt, whose challenge is the argument.
+fn answer_cram(a: SmtpAuthState, challenge: Str) -> Result<SmtpAuthTurn, SmtpAuthError>
+    if a.step > 0
+        return Err(SmtpUnexpectedPrompt(a.step))
+    let response = cram_md5_response(a.username, a.secret, challenge)
+    let line = response!
+    Ok(SmtpAuthTurn { state: advanced(a, true), step: SmtpAuthSend(line) })
+
+// The one failure whose text names what the server offered, which is
+// the half that says whether it was the server or the connection.
+fn no_mechanism_message(offered: [Str], tls: Bool) -> Str
+    let named = list.join(offered, " ")
+    if tls
+        "the server offered no mechanism this client speaks: " + named
+    else
+        "the server offered nothing safe without TLS: " + named
+
 // The mechanism's name as it appears after `AUTH` and in the
 // capability list.
 //
@@ -72,7 +173,10 @@ pub struct SmtpAuthState
 //     println(smtpauth.mechanism_name(SmtpAuthPlain))
 // ```
 pub fn mechanism_name(m: SmtpMechanism) -> Str []
-    todo("smtp-nv.smtpauth.mechanism_name")
+    match m
+        SmtpAuthPlain   => "PLAIN"
+        SmtpAuthLogin   => "LOGIN"
+        SmtpAuthCramMd5 => "CRAM-MD5"
 
 // The mechanism a name denotes, or `None` for one this package does
 // not speak.
@@ -89,7 +193,14 @@ pub fn mechanism_name(m: SmtpMechanism) -> Str []
 //         None    => println("not spoken here")
 // ```
 pub fn mechanism_of(name: Str) -> ?SmtpMechanism []
-    todo("smtp-nv.smtpauth.mechanism_of")
+    let key = str.upper(str.trim(name))
+    if key == "PLAIN"
+        return Some(SmtpAuthPlain)
+    if key == "LOGIN"
+        return Some(SmtpAuthLogin)
+    if key == "CRAM-MD5"
+        return Some(SmtpAuthCramMd5)
+    None
 
 // The mechanism to use, given what the server offered and whether the
 // connection is encrypted.
@@ -108,7 +219,16 @@ pub fn mechanism_of(name: Str) -> ?SmtpMechanism []
 //         None    => println("nothing safe on a cleartext connection")
 // ```
 pub fn best_mechanism(offered: [Str], tls: Bool) -> ?SmtpMechanism []
-    todo("smtp-nv.smtpauth.best_mechanism")
+    var wanted: [SmtpMechanism] = [SmtpAuthCramMd5]
+    if tls
+        wanted = [SmtpAuthPlain, SmtpAuthCramMd5, SmtpAuthLogin]
+    var i = 0
+    while i < list.len(wanted)
+        let m = wanted[i]
+        if offers(offered, mechanism_name(m))
+            return Some(m)
+        i = i + 1
+    None
 
 // True when this mechanism does not put the password on a cleartext
 // wire.
@@ -124,7 +244,10 @@ pub fn best_mechanism(offered: [Str], tls: Bool) -> ?SmtpMechanism []
 //     println("${smtpauth.is_safe_without_tls(SmtpAuthPlain)}")
 // ```
 pub fn is_safe_without_tls(m: SmtpMechanism) -> Bool []
-    todo("smtp-nv.smtpauth.is_safe_without_tls")
+    match m
+        SmtpAuthCramMd5 => true
+        SmtpAuthPlain   => false
+        SmtpAuthLogin   => false
 
 // Begin an exchange.
 //
@@ -140,7 +263,8 @@ pub fn is_safe_without_tls(m: SmtpMechanism) -> Bool []
 //     println("${a.step}")
 // ```
 pub fn begin(m: SmtpMechanism, username: Str, secret: [u8]) -> SmtpAuthState []
-    todo("smtp-nv.smtpauth.begin")
+    SmtpAuthState { mechanism: m, username: username, secret: secret,
+                    step: 0, done: false }
 
 // The initial response to put on the `AUTH` command itself, or `None`
 // for a mechanism that has none.
@@ -160,7 +284,10 @@ pub fn begin(m: SmtpMechanism, username: Str, secret: [u8]) -> SmtpAuthState []
 //         None    => println("needs a prompt first")
 // ```
 pub fn initial_response(a: SmtpAuthState) -> ?Str []
-    todo("smtp-nv.smtpauth.initial_response")
+    match a.mechanism
+        SmtpAuthPlain   => Some(plain_response("", a.username, a.secret))
+        SmtpAuthLogin   => None
+        SmtpAuthCramMd5 => None
 
 // Answer a server prompt.
 //
@@ -178,7 +305,14 @@ pub fn initial_response(a: SmtpAuthState) -> ?Str []
 //         Err(_) => println("refused")
 // ```
 pub fn answer(a: SmtpAuthState, challenge: Str) -> Result<SmtpAuthTurn, SmtpAuthError> []
-    todo("smtp-nv.smtpauth.answer")
+    let bad = nul_fault("username", a.username)
+    match bad
+        Some(e) => Err(e)
+        None    =>
+            match a.mechanism
+                SmtpAuthPlain   => answer_plain(a)
+                SmtpAuthLogin   => answer_login(a)
+                SmtpAuthCramMd5 => answer_cram(a, challenge)
 
 // The state after a prompt, and what to send.
 pub struct SmtpAuthTurn
@@ -201,7 +335,7 @@ pub struct SmtpAuthTurn
 //     println(smtpauth.plain_response("", "user", []))
 // ```
 pub fn plain_response(authzid: Str, username: Str, secret: [u8]) -> Str []
-    todo("smtp-nv.smtpauth.plain_response")
+    base64_of(plain_payload(authzid, username, secret))
 
 // The CRAM-MD5 response for a challenge:
 // `base64(user + " " + hex(hmac_md5(secret, decoded_challenge)))`.
@@ -221,7 +355,14 @@ pub fn plain_response(authzid: Str, username: Str, secret: [u8]) -> Str []
 // ```
 pub fn cram_md5_response(username: Str, secret: [u8],
                          challenge_b64: Str) -> Result<Str, SmtpAuthError> []
-    todo("smtp-nv.smtpauth.cram_md5_response")
+    let decoded = base64.decode(str.trim(challenge_b64), B64Standard)
+    match decoded
+        Err(_)        => Err(SmtpChallengeNotBase64(challenge_b64))
+        Ok(challenge) =>
+            let key = bytes.from_byte_list(secret)
+            let digest = hashing.hmac_md5(key, challenge,
+                                          bytes.zeros(hashing.MD5_DIGEST_BYTES))
+            Ok(base64_of(cram_line(username, digest)))
 
 // True when the exchange has nothing more to send.
 //
@@ -232,7 +373,7 @@ pub fn cram_md5_response(username: Str, secret: [u8],
 //     println("${smtpauth.is_done(smtpauth.begin(SmtpAuthPlain, "u", []))}")
 // ```
 pub fn is_done(a: SmtpAuthState) -> Bool []
-    todo("smtp-nv.smtpauth.is_done")
+    a.done
 
 // Why an exchange could not continue.
 pub enum SmtpAuthError
@@ -261,4 +402,14 @@ pub enum SmtpAuthError
 // ```
 impl Error for SmtpAuthError
     fn message(self) -> Str
-        todo("smtp-nv.smtpauth.AuthError.message")
+        match self
+            SmtpChallengeNotBase64(value)       =>
+                "the challenge is not base64: ${value}"
+            SmtpNulInCredential(what)           =>
+                "a NUL in the ${what} is a field separator"
+            SmtpUnexpectedPrompt(step)          =>
+                "the server prompted a ${step}th time and the mechanism has no answer left"
+            SmtpNoUsableMechanism(offered, tls) =>
+                no_mechanism_message(offered, tls)
+            SmtpAuthRejected(code, text)        =>
+                "the server refused the exchange: ${code} ${text}"

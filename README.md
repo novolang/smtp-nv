@@ -17,12 +17,6 @@ places SMTP needs base64,
 arithmetic. [dkim-nv](https://novo-lang.org/packages/dkim-nv) signs a
 message this package sends.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What message submission is
 
 A mail transfer agent (MTA) is a server that accepts a message and
@@ -146,10 +140,9 @@ fn main() [io, net, time]
                 Err(e) => println(e.message())
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: smtp-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`, which runs the
+whole `tests/` directory. The tests came first and were the
+specification the implementation had to satisfy.
 
 ## What the package contains
 
@@ -183,6 +176,15 @@ port 587 in the clear, and the session then upgrades it with STARTTLS.
 byte and has no STARTTLS at all. RFC 8314 section 3.3 prefers the
 second, because an offer of STARTTLS can be removed in transit and an
 already-encrypted connection cannot.
+
+One thing the second way has over the first today: a TLS session cannot
+yet be negotiated over an already-open socket. `std.tls` has no client
+handshake for one, so `SmtpTcp.smtp_upgrade` answers `IoOther`,
+and `dial_tls` is the only way this package reaches a real encrypted
+server. Everything around the handshake — the `220`, the discard, the
+second EHLO — is written and tested against a transport whose
+`smtp_upgrade` answers a `SmtpTls`, so the day the standard library
+grows the handshake there is no session code left to write.
 
 ## The rules a user needs
 
@@ -301,8 +303,10 @@ already-encrypted connection cannot.
 ## Tests
 
 ```bash
-novo test tests/smtpwire_tests.nv    # 22 tests over the codec and the mechanisms
-novo test tests/smtpsend_tests.nv    # 27 tests over the session and the message
+novo test tests/smtpwire_tests.nv      # 22 tests over the codec and the mechanisms
+novo test tests/smtpsend_tests.nv      # 27 tests over the session and the message
+novo test tests/smtp_edge_tests.nv     # 44 tests over the four rules and a real socket
+novo test tests/smtp_api_tests.nv      # 46 tests over the states, the refusals and the budgets
 ```
 
 The reference data is the specifications' own. RFC 2195's CRAM-MD5
@@ -322,37 +326,25 @@ is refused, that a blind recipient appears in the envelope and in no
 rendered header, and that the same message renders to the same bytes
 twice.
 
-The tests compile today and fail at run, each on the
-`not implemented: smtp-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
+The edge suite is where each of those rules is pinned as bytes: a body
+line that is a single dot and one that begins with a dot, a bare LF
+that becomes CRLF and a CRLF that is not doubled, a reply that
+continues on its next line and an EHLO list read whole, and a 4xx read
+as temporary where a 5xx is permanent. Two transports carry it —
+`SmtpTape` performs nothing, and `SmtpStrict` refuses a body whose
+bytes are wrong before it takes it — and four of its tests run the same
+session code over a real loopback socket, which is the only place
+`SmtpTcp`'s own bodies and the ten-minute DATA budget can be reached.
 
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| The `SMTP_LINE_MAX`, `SMTP_COMMAND_MAX` and the three port constants | yes (they are constants) |
-| `smtpmsg.HEADER_LINE_SOFT_MAX`, `.HEADER_LINE_HARD_MAX` | yes (they are constants) |
-| `smtpwire.reader`, `.reader_with`, `.scan`, `.feed`, `.take`, `.pending_len`, `.parse_reply` | no |
-| `smtpwire.class_of`, `.is_positive`, `.is_temporary`, `.encode` | no |
-| `smtpwire.capabilities_of`, `.no_capabilities`, `.may_pipeline` | no |
-| `smtpwire.data_body`, `.undo_dot_stuffing`, `.transmitted_size` | no |
-| `smtpauth.mechanism_name`, `.mechanism_of`, `.best_mechanism`, `.is_safe_without_tls` | no |
-| `smtpauth.begin`, `.initial_response`, `.answer`, `.is_done` | no |
-| `smtpauth.plain_response`, `.cram_md5_response` | no |
-| `smtpmsg.message`, `.with_bcc`, `.with_to`, `.with_cc`, `.with_header`, `.in_thread` | no |
-| `smtpmsg.with_alternative`, `.with_attachment`, `.with_inline` | no |
-| `smtpmsg.render`, `.envelope_recipients`, `.date_header`, `.boundary` | no |
-| `smtpmsg.encoded_word`, `.needs_encoding`, `.header_fault`, `.fold` | no |
-| `smtptrans.dial_tcp`, `.dial_tls`, `.tls_for`, `.stream_of` | no |
-| `smtptrans`: both `SmtpTransport` implementations | no |
-| `smtpsend.default_options`, `.with_ehlo_domain`, `.allow_cleartext`, `.session` | no |
-| `smtpsend.state_of`, `.capabilities_of`, `.now_ms`, `.is_encrypted` | no |
-| `smtpsend.read_greeting`, `.ehlo`, `.starttls` | no |
-| `smtpsend.authenticate`, `.authenticate_with` | no |
-| `smtpsend.send_envelope`, `.send_data`, `.reset`, `.quit` | no |
-| `smtpsend.accepted_of`, `.refused_of`, `.is_temporary` | no |
-| The four `Error` implementations, one per module that has an error | no |
+The API suite carries the parts a caller meets rather than a transcript
+does: every state a step can be asked from and the words its refusal
+names that state with, the auth mechanisms refused over a wire this
+client cannot trust, the reply a `354` is followed by, RSET and the
+events it reports, and a reply code's class read off its first digit.
+Two of its tests run over a real loopback socket as well: one takes a
+peer's reset as a broken connection, and one drives `starttls` until it
+reaches the standard library's missing handshake from a socket rather
+than from a tape.
 
 ## Licence
 

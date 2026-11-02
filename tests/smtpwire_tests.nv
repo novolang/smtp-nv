@@ -1,10 +1,6 @@
 // smtpwire_tests.nv — the three things a wrong SMTP codec gets wrong
 // quietly, and the two injections it must refuse.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: smtp-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // NO SOCKET IN THIS FILE, AND THAT IS THE MODULE'S CLAIM WORKING.
 // `smtpwire` is `core`-shaped inside a `host` package: every row in it
 // is `[]`, so an entire server transcript is a byte array a test

@@ -1,8 +1,6 @@
 // smtpwire.nv — the command and reply codec.  Sans-IO, and every row
 // here is `[]`.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS MODULE IS `core`-SHAPED INSIDE A `host` PACKAGE, and that is a
 // decision rather than an accident.  There is no `smtp-codec-nv` on
 // the grid: SMTP's wire format is a line, a three-digit number and a
@@ -167,6 +165,449 @@ pub const SMTP_SUBMISSIONS_PORT = 465
 // The plain SMTP port, 25.
 pub const SMTP_PORT = 25
 
+// How many lines one reply may hold before a reader decides the server
+// is not going to stop.
+//
+// RFC 5321 bounds neither the count nor the bytes of a reply, so this
+// is a decision rather than a citation: a real EHLO answers with fewer
+// than twenty, and an unbounded continuation is a memory exhaustion a
+// client with no ceiling walks into.
+const SMTP_REPLY_LINES = 64
+
+// ── reading bytes, one line at a time ────────────────────────────────
+
+// The offset just past the CRLF that ends the line starting at `from`,
+// or -1 while that line is still arriving.
+fn line_end(buf: [u8], from: Int) -> Int
+    var i = from
+    while i + 1 < list.len(buf)
+        if (buf[i] as Int) == 13 and (buf[i + 1] as Int) == 10
+            return i + 2
+        i = i + 1
+    -1
+
+// The three-digit code at `from`, or -1 when those bytes are not three
+// digits.
+fn code_at(buf: [u8], from: Int) -> Int
+    if from + 2 >= list.len(buf)
+        return -1
+    var value = 0
+    for k in 0..3
+        let digit = buf[from + k] as Int - 48
+        if digit < 0 or digit > 9
+            return -1
+        value = value * 10 + digit
+    value
+
+// The byte in column four of the line at `from`, or 0 when the line is
+// too short to have one.
+fn separator_at(buf: [u8], from: Int) -> Int
+    if from + 3 >= list.len(buf)
+        return 0
+    buf[from + 3] as Int
+
+// Whether the line at `from` continues a reply rather than ending it.
+//
+// One character in column four, and the whole of the difference between
+// a five-line capability list and five replies.
+fn continues_line(buf: [u8], from: Int) -> Bool
+    separator_at(buf, from) == 45
+
+// The offset a whole reply ends at, or -1 while one is still arriving.
+//
+// Limits are `scan_limited`'s; this is the walk both of them share.
+fn reply_end(buf: [u8], from: Int) -> Int
+    var pos = from
+    while pos < list.len(buf)
+        let stop = line_end(buf, pos)
+        if stop < 0
+            return -1
+        if not continues_line(buf, pos)
+            return stop
+        pos = stop
+    -1
+
+// The refusal a reply's lines carry: one wider than the reader's limit,
+// or more continuation lines than it will hold.
+//
+// `end` is where the reply ends, or -1 when the buffer does not hold
+// all of it yet — in which case the unfinished tail is measured too,
+// because a line that will never fit is not a line to keep reading.
+fn reply_fault(buf: [u8], from: Int, end: Int, max_line: Int, max_lines: Int) -> ?SmtpWireError
+    var stop_at = list.len(buf)
+    if end >= 0
+        stop_at = end
+    var pos = from
+    var lines = 0
+    while pos < stop_at
+        let stop = line_end(buf, pos)
+        if stop < 0
+            let tail = stop_at - pos
+            if tail > max_line
+                return Some(SmtpLineTooLong(pos, tail))
+            return None
+        let width = stop - pos
+        if width > max_line
+            return Some(SmtpLineTooLong(pos, width))
+        lines = lines + 1
+        if lines > max_lines
+            return Some(SmtpTooManyReplyLines(lines))
+        pos = stop
+    None
+
+// The walk, with the reader's own limits enforced.
+fn scan_limited(buf: [u8], from: Int, max_line: Int,
+                max_lines: Int) -> Result<SmtpScan, SmtpWireError>
+    let end = reply_end(buf, from)
+    let fault = reply_fault(buf, from, end, max_line, max_lines)
+    match fault
+        Some(e) => Err(e)
+        None    =>
+            if end < 0
+                return Ok(SmtpNeedLine)
+            Ok(SmtpReplyAt(end))
+
+// One whole reply, whose last line ends at `end`.
+//
+// The shapes are checked here and the widths are not: every caller has
+// already walked the buffer with `scan_limited` and knows what a reader
+// configured to allow this buffer would say.
+fn read_reply(buf: [u8], end: Int) -> Result<SmtpReply, SmtpWireError>
+    var pos = 0
+    var code = 0
+    var first = true
+    var lines: [Str] = []
+    while pos < end
+        let stop = line_end(buf, pos)
+        // cov: skip — defensive: `end` is where `reply_end`, the same
+        // `line_end` walk, found the last line to end, and `pos` is
+        // inside that region, so a line that does not end there or ends
+        // before it cannot be seen here.  The shape checks below are the
+        // ones a caller can reach.
+        if stop < 0 or stop > end
+            return Err(SmtpMalformedReply(pos))
+        let here = code_at(buf, pos)
+        if here < 0
+            return Err(SmtpMalformedReply(pos))
+        let separator = separator_at(buf, pos)
+        if separator != 32 and separator != 45
+            return Err(SmtpMalformedReply(pos))
+        if first
+            code = here
+            first = false
+        elif here != code
+            // Every line of a multiline reply repeats the code, so a
+            // line carrying another one is a reply that ended and a new
+            // one that nobody framed.
+            return Err(SmtpMalformedReply(pos))
+        lines = list.push(lines, bytes.byte_list_to_str(list.slice(buf, pos + 4, stop - 2)))
+        pos = stop
+    if first
+        // cov: skip — unreachable: the `end` here is one
+        // `scan_limited` framed as a whole reply, so the loop above ran
+        // at least once and cleared this flag — the empty case is
+        // refused by the caller as `SmtpMalformedReply` before this is
+        // asked to parse.
+        return Err(SmtpMalformedReply(0))
+    if code < 200 or code > 599
+        return Err(SmtpReplyCodeOutOfRange(code))
+    let head = lines[0]
+    Ok(SmtpReply { code: code, enhanced: enhanced_of(head), lines: lines })
+
+// The words of a line, split on runs of spaces.
+fn tokens(line: Str) -> [Str]
+    let parts = str.split(str.trim(line), " ")
+    var out: [Str] = []
+    for part in parts
+        if str.len(part) > 0
+            out = list.push(out, part)
+    out
+
+// The first word, or `""` when the line has none.
+fn first_of(words: [Str]) -> Str
+    if list.len(words) == 0
+        return ""
+    words[0]
+
+// Everything after the first word.
+fn rest_of(words: [Str]) -> [Str]
+    // cov: skip — unreachable: both callers reach this only inside a
+    // branch on `first_of(words)` being `SIZE` or `AUTH`, which an empty
+    // word list cannot produce — its first word is `""`.  `SIZE` with no
+    // argument reaches the slice with a list of one.
+    if list.len(words) == 0
+        return []
+    list.slice(words, 1, list.len(words))
+
+// Whether every character is a digit or a dot, with at least one of
+// each: the shape of an enhanced status code, and not the shape of a
+// host name or a size.
+fn is_enhanced_word(word: Str) -> Bool
+    var dots = 0
+    var digits = 0
+    var clean = true
+    for i in 0..str.len(word)
+        let b = str.byte_at_or(word, i, 0)
+        if b == 46
+            dots = dots + 1
+        elif b >= 48 and b <= 57
+            digits = digits + 1
+        else
+            clean = false
+    clean and dots > 0 and digits > 0
+
+// RFC 3463's `5.7.1`, when the line's first word is one.
+//
+// The first word and nothing else: `smtp.example.com` is a host name
+// with dots in it and `35882577` is a size, and neither says why.
+fn enhanced_of(text: Str) -> Str
+    let words = tokens(text)
+    let word = first_of(words)
+    if is_enhanced_word(word)
+        word
+    else
+        ""
+
+// A decimal count, or 0 when the text is not one.
+fn int_of(text: Str) -> Int
+    let value = str.to_int(str.trim(text))
+    match value
+        Some(n) => n
+        None    => 0
+
+// ── writing bytes, one command at a time ─────────────────────────────
+
+// The bytes of `s` appended to `out`.
+fn put_str(out: [u8], s: Str) -> [u8]
+    var acc = out[:]
+    list.append(acc, list.map(list.range(0, str.len(s)), i => str.byte_at_or(s, i, 0) as u8))
+    acc
+
+// Whether a value carries the CR or the LF that would end the command
+// early and begin another one the caller never wrote.
+fn has_crlf(value: Str) -> Bool
+    for i in 0..str.len(value)
+        let b = str.byte_at_or(value, i, 0)
+        if b == 13 or b == 10
+            return true
+    false
+
+// The first of `values` that carries a CR or LF, as the refusal that
+// names what kind of argument it was.
+fn fault_in(what: Str, values: [Str]) -> ?SmtpWireError
+    var i = 0
+    while i < list.len(values)
+        if has_crlf(values[i])
+            return Some(SmtpControlCharacterInArgument(what))
+        i = i + 1
+    None
+
+// The refusal a command's arguments carry, or `None` when they are
+// clean.  The arguments are checked before the parameters because an
+// address is the half a caller's data reaches.
+fn first_fault(what: Str, args: [Str], params: [Str]) -> ?SmtpWireError
+    let bad = fault_in(what, args)
+    match bad
+        Some(e) => Some(e)
+        None    => fault_in("ESMTP parameter", params)
+
+// `line` with `word` after it, or just `word` when `line` is still
+// empty — which is what makes a bare AUTH continuation line one word.
+fn append_word(line: Str, word: Str) -> Str
+    if str.len(line) == 0
+        word
+    else
+        line + " " + word
+
+// The command line: the verb, then its arguments, then its parameters,
+// single spaces between.
+fn join_words(verb: Str, args: [Str], params: [Str]) -> Str
+    var line = verb
+    for a in args
+        line = append_word(line, a)
+    for p in params
+        line = append_word(line, p)
+    line
+
+// One command, from its parts: the parts are checked for the CR and LF
+// that would split it into two commands, and the whole line against
+// RFC 5321's 512-byte ceiling — CRLF included, which is what the RFC
+// counts.
+fn frame(verb: Str, what: Str, args: [Str], params: [Str]) -> Result<[u8], SmtpWireError>
+    let bad = first_fault(what, args, params)
+    match bad
+        Some(e) => Err(e)
+        None    => complete_command(join_words(verb, args, params))
+
+// The ceiling and the CRLF of a finished command line.
+fn complete_command(line: Str) -> Result<[u8], SmtpWireError>
+    if str.len(line) + 2 > SMTP_COMMAND_MAX
+        return Err(SmtpCommandTooLong(str.len(line) + 2))
+    var start: [u8] = []
+    start = put_str(start, line)
+    Ok(put_str(start, "\r\n"))
+
+// `<address>`, the angle brackets every envelope command carries.
+fn angle(address: Str) -> Str
+    "<" + address + ">"
+
+// `MAIL FROM:<addr>` and `RCPT TO:<addr>`: the address against the
+// colon, and only the ESMTP parameters after it spaced.
+//
+// RFC 5321 § 3.3 says so in as many words — "spaces are not permitted
+// on either side of the colon following FROM in the MAIL command or TO
+// in the RCPT command" — and a client that puts one there is a client
+// a strict server refuses.  The address is checked exactly like every
+// other word: a CRLF inside it is how a web form's stray newline
+// becomes an open relay.
+fn frame_path(verb: Str, path: Str, params: [Str]) -> Result<[u8], SmtpWireError>
+    let address = angle(path)
+    let head = verb + address
+    let bad = first_fault("address", [address], params)
+    match bad
+        Some(e) => Err(e)
+        None    => complete_command(join_words(head, [], params))
+
+// `AUTH <mechanism>`, with the initial response appended when there is
+// one.
+fn auth_command(mechanism: Str, initial: ?Str) -> Result<[u8], SmtpWireError>
+    match initial
+        Some(response) => frame("AUTH", "mechanism or response",
+                                [mechanism, response], [])
+        None           => frame("AUTH", "mechanism", [mechanism], [])
+
+// Whether one command may be sent before its predecessor's reply has
+// arrived.
+//
+// The barrier list is RFC 2920's, plus HELO — EHLO's fallback opens the
+// session the same way and its reply is what everything after it
+// depends on — plus the AUTH exchange, which RFC 4954 makes one
+// conversation.
+fn pipelinable(c: SmtpCommand) -> Bool
+    match c
+        SmtpEhlo(_)         => false
+        SmtpHelo(_)         => false
+        SmtpStartTls        => false
+        SmtpAuth(_, _)      => false
+        SmtpAuthContinue(_) => false
+        SmtpData            => false
+        SmtpQuit            => false
+        SmtpMailFrom(_, _)  => true
+        SmtpRcptTo(_, _)    => true
+        SmtpEndOfData       => true
+        SmtpRset            => true
+        SmtpNoop            => true
+
+// ── the body, stuffed and terminated ─────────────────────────────────
+
+// The message with every LF that is not already preceded by a CR given
+// one, which is the whole of "CRLF on the wire whatever the caller's
+// body used".
+//
+// A CRLF already in the body is left alone and never doubled.  A CR
+// that stands alone is left alone too: it is not a line ending this
+// module can prove the caller meant, and inventing one hides the bug
+// rather than reporting it.
+fn normalize_lf(message: [u8]) -> [u8]
+    var out: [u8] = []
+    var previous = -1
+    for b in message
+        let value = b as Int
+        if value == 10 and previous != 13
+            out = list.push(out, 13 as u8)
+        out = list.push(out, b)
+        previous = value
+    out
+
+// Whether the buffer ends with CRLF.
+fn ends_with_crlf(buf: [u8]) -> Bool
+    let n = list.len(buf)
+    if n < 2
+        return false
+    (buf[n - 1] as Int) == 10 and (buf[n - 2] as Int) == 13
+
+// Every line that begins with a dot given another one, so that a line
+// which is a dot alone cannot end the message early.
+fn stuff(body: [u8]) -> [u8]
+    var out: [u8] = []
+    var at_line_start = true
+    for b in body
+        let value = b as Int
+        if at_line_start and value == 46
+            out = list.push(out, 46 as u8)
+        out = list.push(out, b)
+        at_line_start = value == 10
+    out
+
+// The stuffed body: the CRLF its last line needs when it is missing
+// one, and then the `.` line that ends the message.
+//
+// An empty message is the terminator and nothing else, which is what a
+// caller sending no body at all has to transmit.
+fn complete(stuffed: [u8]) -> [u8]
+    var out = stuffed[:]
+    if list.len(out) > 0 and not ends_with_crlf(out)
+        out = list.push(out, 13 as u8)
+        out = list.push(out, 10 as u8)
+    out = list.push(out, 46 as u8)
+    out = list.push(out, 13 as u8)
+    out = list.push(out, 10 as u8)
+    out
+
+// The first line of a body wider than SMTP allows, CRLF included.
+fn body_line_fault(body: [u8]) -> ?SmtpWireError
+    var pos = 0
+    let n = list.len(body)
+    while pos < n
+        let stop = line_end(body, pos)
+        var width = n - pos
+        if stop >= 0
+            width = stop - pos
+        if width > SMTP_LINE_MAX
+            return Some(SmtpLineTooLong(pos, width))
+        if stop < 0
+            return None
+        pos = stop
+    None
+
+// The transmitted body without the `.` line that ended it, when the
+// terminator is there.
+//
+// The terminator is a line, so the byte before its dot is a line feed —
+// `..\r\n` at the very end of a body is a stuffed dot and not a
+// terminator, and this is the check that tells them apart.
+fn without_terminator(transmitted: [u8]) -> [u8]
+    let n = list.len(transmitted)
+    if n < 3
+        return transmitted[:]
+    if (transmitted[n - 1] as Int) != 10 or (transmitted[n - 2] as Int) != 13
+        return transmitted[:]
+    if (transmitted[n - 3] as Int) != 46
+        return transmitted[:]
+    if n > 3 and (transmitted[n - 4] as Int) != 10
+        return transmitted[:]
+    list.slice(transmitted, 0, n - 3)
+
+// The message a stuffed body was made from.
+fn unstuff(transmitted: [u8]) -> [u8]
+    var out: [u8] = []
+    var at_line_start = true
+    for b in transmitted
+        let value = b as Int
+        var keep = true
+        if at_line_start and value == 46
+            keep = false
+        if keep
+            out = list.push(out, b)
+        at_line_start = value == 10
+    out
+
+// `xs` and `ys` as one list, in that order.
+fn cat(xs: [u8], ys: [u8]) -> [u8]
+    var out: [u8] = list.map(xs, x => x)
+    list.append(out, list.map(ys, y => y))
+    out
+
 // A reader with the default limits.
 //
 // ```novo
@@ -176,7 +617,8 @@ pub const SMTP_PORT = 25
 //     println("${smtpwire.reader().max_line}")
 // ```
 pub fn reader() -> SmtpReader []
-    todo("smtp-nv.smtpwire.reader")
+    SmtpReader { pending: [], offset: 0, max_line: SMTP_LINE_MAX,
+                 max_lines: SMTP_REPLY_LINES }
 
 // A reader with limits of the caller's own.
 //
@@ -187,7 +629,7 @@ pub fn reader() -> SmtpReader []
 //     println("${smtpwire.reader_with(1000, 64).max_lines}")
 // ```
 pub fn reader_with(max_line: Int, max_lines: Int) -> SmtpReader []
-    todo("smtp-nv.smtpwire.reader_with")
+    SmtpReader { pending: [], offset: 0, max_line: max_line, max_lines: max_lines }
 
 // Whether a buffer holds a whole reply yet, without consuming
 // anything.
@@ -203,7 +645,10 @@ pub fn reader_with(max_line: Int, max_lines: Int) -> SmtpReader []
 //         SmtpReplyAt(at) => println("${at}")
 // ```
 pub fn scan(buf: [u8]) -> SmtpScan []
-    todo("smtp-nv.smtpwire.scan")
+    let end = reply_end(buf, 0)
+    if end < 0
+        return SmtpNeedLine
+    SmtpReplyAt(end)
 
 // Feed bytes, and take the first reply they completed.
 //
@@ -216,7 +661,10 @@ pub fn scan(buf: [u8]) -> SmtpScan []
 //         Err(_) => println("refused")
 // ```
 pub fn feed(r: SmtpReader, data: [u8]) -> Result<SmtpStep, SmtpWireError> []
-    todo("smtp-nv.smtpwire.feed")
+    let held = list.slice(r.pending, r.offset, list.len(r.pending))
+    let fresh = SmtpReader { pending: cat(held, data), offset: 0,
+                             max_line: r.max_line, max_lines: r.max_lines }
+    take(fresh)
 
 // Take the next reply out of what has already been fed.
 //
@@ -229,7 +677,18 @@ pub fn feed(r: SmtpReader, data: [u8]) -> Result<SmtpStep, SmtpWireError> []
 //         Err(_) => println("refused")
 // ```
 pub fn take(r: SmtpReader) -> Result<SmtpStep, SmtpWireError> []
-    todo("smtp-nv.smtpwire.take")
+    let found = scan_limited(r.pending, r.offset, r.max_line, r.max_lines)
+    match found!
+        SmtpNeedLine     =>
+            Ok(SmtpStep { reader: r, reply: None })
+        SmtpReplyAt(end) =>
+            let slice = list.slice(r.pending, r.offset, end)
+            let reply = read_reply(slice, end - r.offset)
+            let parsed = reply!
+            let moved = SmtpReader { pending: r.pending, offset: end,
+                                     max_line: r.max_line,
+                                     max_lines: r.max_lines }
+            Ok(SmtpStep { reader: moved, reply: Some(parsed) })
 
 // How many fed bytes have not yet made a reply.
 //
@@ -240,7 +699,7 @@ pub fn take(r: SmtpReader) -> Result<SmtpStep, SmtpWireError> []
 //     println("${smtpwire.pending_len(smtpwire.reader())}")
 // ```
 pub fn pending_len(r: SmtpReader) -> Int []
-    todo("smtp-nv.smtpwire.pending_len")
+    list.len(r.pending) - r.offset
 
 // One whole reply parsed out of a complete buffer.
 //
@@ -255,7 +714,11 @@ pub fn pending_len(r: SmtpReader) -> Int []
 //         Err(_) => println("not a reply")
 // ```
 pub fn parse_reply(buf: [u8]) -> Result<SmtpReply, SmtpWireError> []
-    todo("smtp-nv.smtpwire.parse_reply")
+    let found = scan_limited(buf, 0, SMTP_LINE_MAX, SMTP_REPLY_LINES)
+    match found!
+        SmtpNeedLine     => Err(SmtpMalformedReply(list.len(buf)))
+        SmtpReplyAt(end) =>
+            read_reply(buf, end)
 
 // The class of a reply code — the only part a client may branch on.
 //
@@ -272,7 +735,17 @@ pub fn parse_reply(buf: [u8]) -> Result<SmtpReply, SmtpWireError> []
 //         _             => println("something else")
 // ```
 pub fn class_of(code: Int) -> SmtpReplyClass []
-    todo("smtp-nv.smtpwire.class_of")
+    // The first digit, spelled as ranges so that a code outside 200..599
+    // — which `parse_reply` refuses but a caller can hand to this
+    // function directly — still answers something rather than nothing.
+    if code >= 500
+        SmtpPermanent
+    elif code >= 400
+        SmtpTransient
+    elif code >= 300
+        SmtpIntermediate
+    else
+        SmtpPositive
 
 // True for a 2yz.
 //
@@ -283,7 +756,7 @@ pub fn class_of(code: Int) -> SmtpReplyClass []
 //     println("${smtpwire.is_positive(250)}")
 // ```
 pub fn is_positive(code: Int) -> Bool []
-    todo("smtp-nv.smtpwire.is_positive")
+    code >= 200 and code < 300
 
 // True when trying the same thing later could work: a 4yz, and
 // nothing else.
@@ -295,7 +768,7 @@ pub fn is_positive(code: Int) -> Bool []
 //     println("${smtpwire.is_temporary(451)}")
 // ```
 pub fn is_temporary(code: Int) -> Bool []
-    todo("smtp-nv.smtpwire.is_temporary")
+    code >= 400 and code < 500
 
 // The bytes of a command, CRLF included.
 //
@@ -309,7 +782,19 @@ pub fn is_temporary(code: Int) -> Bool []
 //         Err(_) => println("refused")
 // ```
 pub fn encode(c: SmtpCommand) -> Result<[u8], SmtpWireError> []
-    todo("smtp-nv.smtpwire.encode")
+    match c
+        SmtpEhlo(domain)             => frame("EHLO", "domain", [domain], [])
+        SmtpHelo(domain)             => frame("HELO", "domain", [domain], [])
+        SmtpStartTls                 => frame("STARTTLS", "argument", [], [])
+        SmtpAuth(mechanism, initial) => auth_command(mechanism, initial)
+        SmtpAuthContinue(response)   => frame("", "response", [response], [])
+        SmtpMailFrom(path, params)   => frame_path("MAIL FROM:", path, params)
+        SmtpRcptTo(path, params)     => frame_path("RCPT TO:", path, params)
+        SmtpData                     => frame("DATA", "argument", [], [])
+        SmtpEndOfData                => frame(".", "argument", [], [])
+        SmtpRset                     => frame("RSET", "argument", [], [])
+        SmtpNoop                     => frame("NOOP", "argument", [], [])
+        SmtpQuit                     => frame("QUIT", "argument", [], [])
 
 // The capability list an EHLO reply describes.
 //
@@ -321,7 +806,44 @@ pub fn encode(c: SmtpCommand) -> Result<[u8], SmtpWireError> []
 //     println("${smtpwire.capabilities_of(r).starttls}")
 // ```
 pub fn capabilities_of(r: SmtpReply) -> SmtpCapabilities []
-    todo("smtp-nv.smtpwire.capabilities_of")
+    var greeting = ""
+    var first = true
+    var starttls = false
+    var pipelining = false
+    var smtputf8 = false
+    var eight_bit = false
+    var max_size = 0
+    var auth: [Str] = []
+    var other: [Str] = []
+    for line in r.lines
+        if first
+            // The greeting is the domain the server calls itself, and
+            // it is not an extension: a caller that put it in `other`
+            // would have to know to skip the first entry of a list
+            // whose whole purpose is to be read to the end.
+            greeting = line
+            first = false
+        else
+            let words = tokens(line)
+            let key = str.upper(first_of(words))
+            if key == "STARTTLS"
+                starttls = true
+            elif key == "PIPELINING"
+                pipelining = true
+            elif key == "SMTPUTF8"
+                smtputf8 = true
+            elif key == "8BITMIME"
+                eight_bit = true
+            elif key == "SIZE"
+                max_size = int_of(first_of(rest_of(words)))
+            elif key == "AUTH"
+                auth = rest_of(words)
+            else
+                other = list.push(other, line)
+    SmtpCapabilities { greeting: greeting, starttls: starttls,
+                       pipelining: pipelining, smtputf8: smtputf8,
+                       eight_bit_mime: eight_bit, max_size: max_size,
+                       auth_mechanisms: auth, other: other }
 
 // Capabilities with nothing announced.
 //
@@ -335,7 +857,9 @@ pub fn capabilities_of(r: SmtpReply) -> SmtpCapabilities []
 //     println("${smtpwire.no_capabilities().pipelining}")
 // ```
 pub fn no_capabilities() -> SmtpCapabilities []
-    todo("smtp-nv.smtpwire.no_capabilities")
+    SmtpCapabilities { greeting: "", starttls: false, pipelining: false,
+                       smtputf8: false, eight_bit_mime: false, max_size: 0,
+                       auth_mechanisms: [], other: [] }
 
 // A message body with its dots stuffed and its terminator appended,
 // ready to follow a DATA.
@@ -354,7 +878,14 @@ pub fn no_capabilities() -> SmtpCapabilities []
 //         Err(_) => println("refused")
 // ```
 pub fn data_body(message: [u8]) -> Result<[u8], SmtpWireError> []
-    todo("smtp-nv.smtpwire.data_body")
+    // The caller's line endings first, then the dots, then the
+    // terminator: a dot is only a line's first byte once the lines are
+    // the ones that go on the wire.
+    let stuffed = stuff(normalize_lf(message))
+    let fault = body_line_fault(stuffed)
+    match fault
+        Some(e) => Err(e)
+        None    => Ok(complete(stuffed))
 
 // The reverse of `data_body`: a transmitted body back to the message
 // it was made from.
@@ -372,7 +903,10 @@ pub fn data_body(message: [u8]) -> Result<[u8], SmtpWireError> []
 //         Err(_) => println("refused")
 // ```
 pub fn undo_dot_stuffing(transmitted: [u8]) -> Result<[u8], SmtpWireError> []
-    todo("smtp-nv.smtpwire.undo_dot_stuffing")
+    let fault = body_line_fault(transmitted)
+    match fault
+        Some(e) => Err(e)
+        None    => Ok(unstuff(without_terminator(transmitted)))
 
 // How many bytes a message becomes on the wire after stuffing and
 // termination.
@@ -389,7 +923,15 @@ pub fn undo_dot_stuffing(transmitted: [u8]) -> Result<[u8], SmtpWireError> []
 //     println("${smtpwire.transmitted_size([])}")
 // ```
 pub fn transmitted_size(message: [u8]) -> Int []
-    todo("smtp-nv.smtpwire.transmitted_size")
+    // The arithmetic rather than `data_body`'s answer, because this is
+    // the question a caller asks BEFORE it has committed to sending:
+    // what the body would cost, whether or not it turns out to have a
+    // line SMTP will not carry.
+    let stuffed = stuff(normalize_lf(message))
+    var total = list.len(stuffed) + 3
+    if list.len(stuffed) > 0 and not ends_with_crlf(stuffed)
+        total = total + 2
+    total
 
 // True when a set of commands may be sent back to back without
 // waiting for each reply.
@@ -407,7 +949,7 @@ pub fn transmitted_size(message: [u8]) -> Int []
 //     println("${smtpwire.may_pipeline([SmtpRset, SmtpNoop])}")
 // ```
 pub fn may_pipeline(group: [SmtpCommand]) -> Bool []
-    todo("smtp-nv.smtpwire.may_pipeline")
+    list.all(group, c => pipelinable(c))
 
 // Why a reply or a command could not be read or written.
 pub enum SmtpWireError
@@ -440,4 +982,16 @@ pub enum SmtpWireError
 // ```
 impl Error for SmtpWireError
     fn message(self) -> Str
-        todo("smtp-nv.smtpwire.message")
+        match self
+            SmtpLineTooLong(at, len)             =>
+                "at ${at}: a line of ${len} bytes is longer than SMTP's 1000"
+            SmtpTooManyReplyLines(count)         =>
+                "${count} lines is more than one reply may hold"
+            SmtpMalformedReply(at)               =>
+                "at ${at}: a reply line is three digits and a space or a hyphen"
+            SmtpReplyCodeOutOfRange(code)        =>
+                "${code} is not a reply code — they run from 200 to 599"
+            SmtpControlCharacterInArgument(what) =>
+                "a CR or LF in the ${what} would make one command into two"
+            SmtpCommandTooLong(len)              =>
+                "a command line of ${len} bytes is longer than SMTP's 512"

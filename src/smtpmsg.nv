@@ -1,8 +1,6 @@
 // smtpmsg.nv — the message itself: RFC 5322 headers and a MIME body.
 // Every row here is `[]`.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE ENVELOPE IS NOT THE HEADERS, AND CONFLATING THEM IS THE BUG
 // EVERY FIRST EMAIL LIBRARY HAS.  `MAIL FROM` and `RCPT TO` are what
 // the server routes on; `From:`, `To:` and `Cc:` are text inside the
@@ -26,7 +24,10 @@
 // `header_fault` is that check and `render` calls it, so the injected
 // header cannot be built whatever the calling program believed.
 
+use base64
 use civil
+use mimeext
+use mimetype
 
 // One header field.
 pub struct SmtpHeader
@@ -93,6 +94,725 @@ pub const HEADER_LINE_SOFT_MAX = 78
 // The hard limit, 998 characters, CRLF excluded.
 pub const HEADER_LINE_HARD_MAX = 998
 
+// ── the arithmetic the builder is written from ───────────────────────
+
+// How many bytes of a value go into one encoded word.  base64 turns 45
+// bytes into 60 characters, and the `=?utf-8?B?` and `?=` around them
+// bring that to 72, inside RFC 2047's limit of 75.
+const ENCODED_WORD_BYTES = 45
+
+// How much of a token `boundary` keeps, so that the whole boundary
+// stays inside RFC 2046's limit of 70 characters.
+const BOUNDARY_BODY_MAX = 60
+
+// How long a plain-text line may be before a part is base64'd instead.
+// The hard limit upstream is SMTP's 1000-byte line; 78 is RFC 5322's
+// soft limit for text, and a part that respects it needs no encoding.
+const PART_LINE_SOFT_MAX = 78
+
+// How wide a base64 line is wrapped.  RFC 2045's own limit.
+const BASE64_LINE_MAX = 76
+
+// The bytes of `s`, as the list type the parts are built from.
+fn bytes_of(s: Str) -> [u8]
+    var out: [u8] = list.map(list.range(0, str.len(s)), i => str.byte_at_or(s, i, 0) as u8)
+    out
+
+// `out` with `s` on the end of it.
+fn put_str(out: [u8], s: Str) -> [u8]
+    var acc = out[:]
+    list.append(acc, list.map(list.range(0, str.len(s)), i => str.byte_at_or(s, i, 0) as u8))
+    acc
+
+// `out` with a line ending on it, which on the wire is CRLF.
+fn put_crlf(out: [u8]) -> [u8]
+    var acc = out[:]
+    acc = list.push(acc, 13 as u8)
+    acc = list.push(acc, 10 as u8)
+    acc
+
+// Whether these bytes already end a line, which is what keeps a part's
+// trailing blank line out of the message.
+fn ends_with_crlf(buf: [u8]) -> Bool
+    let n = list.len(buf)
+    // cov: skip — unreachable: the only caller asks this of a part the
+    // boundary line has already been written into, so the shortest
+    // buffer that can arrive holds four bytes and this guard is the
+    // fold being exhaustive rather than a buffer a caller can build.
+    if n < 2
+        return false
+    buf[n - 1] == 10 and buf[n - 2] == 13
+
+// Two digits, zero filled.
+fn two(n: Int) -> Str
+    if n < 10
+        return "0" + str.from_int(n)
+    str.from_int(n)
+
+// A month under the name RFC 5322 § 3.3 spells it with.
+fn month_name(m: Month) -> Str
+    match m
+        Jan => "Jan"
+        Feb => "Feb"
+        Mar => "Mar"
+        Apr => "Apr"
+        May => "May"
+        Jun => "Jun"
+        Jul => "Jul"
+        Aug => "Aug"
+        Sep => "Sep"
+        Oct => "Oct"
+        Nov => "Nov"
+        Dec => "Dec"
+
+// A weekday under the abbreviated name RFC 5322 § 3.3 spells it with.
+fn weekday_name(w: Weekday) -> Str
+    match w
+        Mon => "Mon"
+        Tue => "Tue"
+        Wed => "Wed"
+        Thu => "Thu"
+        Fri => "Fri"
+        Sat => "Sat"
+        Sun => "Sun"
+
+// `+hhmm`, which is what RFC 5322 writes and what RFC 3339's `+hh:mm`
+// is not.
+fn zone_text(offset_minutes: Int) -> Str
+    var sign = "+"
+    var left = offset_minutes
+    if left < 0
+        sign = "-"
+        left = 0 - left
+    sign + two(left / 60) + two(left % 60)
+
+// The whole `Date:` value: the weekday, the day, the month, the year,
+// the time and the zone, in that order.
+fn date_text(dt: CivilDateTime, offset_minutes: Int) -> Str
+    let d = dt.date
+    let t = dt.time
+    let day = weekday_name(civil.weekday(d)) + ", " + str.from_int(d.day) + " "
+    let month = month_name(civil.month_of(d)) + " " + str.from_int(d.year) + " "
+    let clock = two(t.hour) + ":" + two(t.minute) + ":" + two(t.second) + " "
+    day + month + clock + zone_text(offset_minutes)
+
+// Whether a byte has to leave 7-bit land.
+fn has_high_byte(value: Str) -> Bool
+    var i = 0
+    while i < str.len(value)
+        if str.byte_at_or(value, i, 0) > 127
+            return true
+        i = i + 1
+    false
+
+// A UTF-8 continuation byte, which is never the first byte of a
+// character and so never a place a chunk may begin.
+fn continuation(b: Int) -> Bool
+    b >= 128 and b < 192
+
+// One chunk in its encoded-word frame.
+fn encoded_word_of(chunk: Str) -> Str
+    "=?utf-8?B?" + base64.encode(bytes.from_str(chunk), B64Standard, B64Padded) + "?="
+
+// A value as RFC 2047 encoded words, each inside the 75-character
+// limit, cut between characters and never through one.
+fn encoded_words(value: Str) -> [Str]
+    var words: [Str] = []
+    let n = str.len(value)
+    var at = 0
+    while at < n
+        var cut = at + ENCODED_WORD_BYTES
+        while cut > at and continuation(str.byte_at_or(value, cut, 0))
+            cut = cut - 1
+        if cut == at
+            // Not valid UTF-8 at this offset.  Cutting at the byte is
+            // the wrong character and a loop that cannot make progress
+            // is worse than either.
+            cut = at + ENCODED_WORD_BYTES
+        if cut > n
+            cut = n
+        words = list.push(words, encoded_word_of(str.slice(value, at, cut)))
+        at = cut
+    words
+
+// A value as it will be written: encoded when it is not ASCII, and
+// unchanged when it holds a CR or an LF, which is the fault `render`
+// refuses rather than one an encoding silently hides.
+fn written_value(value: Str) -> Str
+    if has_newline(value)
+        return value
+    if needs_encoding(value)
+        return encoded_word(value)
+    value
+
+// A valid field name: printable ASCII with no colon and no space.
+fn header_name_ok(name: Str) -> Bool
+    if str.len(name) == 0
+        return false
+    var i = 0
+    while i < str.len(name)
+        let b = str.byte_at_or(name, i, 0)
+        if b < 33 or b > 126 or b == 58
+            return false
+        i = i + 1
+    true
+
+// A CR or an LF, which ends the header and begins another one.
+fn has_newline(value: Str) -> Bool
+    var i = 0
+    while i < str.len(value)
+        let b = str.byte_at_or(value, i, 0)
+        if b == 13 or b == 10
+            return true
+        i = i + 1
+    false
+
+// A control character, which neither a header value nor an address may
+// hold.
+fn has_control(value: Str) -> Bool
+    var i = 0
+    while i < str.len(value)
+        let b = str.byte_at_or(value, i, 0)
+        if b < 32 or b == 127
+            return true
+        i = i + 1
+    false
+
+// Why one address may not be written, or `None`.
+fn address_fault(a: Str) -> ?SmtpMessageError
+    if str.index(a, "@") == None
+        return Some(SmtpBadAddress(a))
+    if has_control(a)
+        return Some(SmtpBadAddress(a))
+    None
+
+// The fault of the first bad address in a list.
+fn addresses_fault(xs: [Str]) -> ?SmtpMessageError
+    for a in xs
+        let bad = address_fault(a)
+        if bad != None
+            return bad
+    None
+
+// The fault of an address the caller may or may not have set.
+fn optional_address_fault(a: ?Str) -> ?SmtpMessageError
+    match a
+        None    => None
+        Some(v) => address_fault(v)
+
+// The value of an optional field, or the empty string.
+fn optional_text(v: ?Str) -> Str
+    match v
+        None    => ""
+        Some(s) => s
+
+// A value a header parameter may hold inside quotes.  Everything
+// outside printable ASCII, and the two bytes that would end the quoted
+// string or escape out of it, becomes `_` — which is lossy for a
+// filename with a non-ASCII character in it, and is the alternative to
+// RFC 2231's percent encoding, which this package does not write.
+fn safe_parameter(value: Str) -> Str
+    var out = ""
+    var i = 0
+    while i < str.len(value)
+        let b = str.byte_at_or(value, i, 0)
+        if b < 32 or b > 126 or b == 34 or b == 92
+            out = out + "_"
+        else
+            out = out + str.from_byte(b)
+        i = i + 1
+    out
+
+// An identifier in the angle brackets RFC 5322 § 3.6.4 puts it in.
+fn angled(value: Str) -> Str
+    "<" + safe_parameter(value) + ">"
+
+// Every identifier of a thread in its own brackets.
+fn threaded(ids: [Str]) -> [Str]
+    var out: [Str] = list.map(ids, id => angled(id))
+    out
+
+// A `References:` value: the ancestry, oldest first, one space
+// between.
+fn references_text(ids: [Str]) -> Str
+    str.join(threaded(ids), " ")
+
+// An `In-Reply-To:` value, which is one identifier and not a list.
+fn optional_thread(id: ?Str) -> Str
+    match id
+        None    => ""
+        Some(v) => angled(v)
+
+// The folded lines of one header, the field name on the first.
+//
+// A fold replaces a space with CRLF and the space that follows it, so
+// unfolding the header gives the value back byte for byte.
+fn fold_lines(name: Str, value: Str) -> [Str]
+    let parts = str.split(str.trim(value), " ")
+    var lines: [Str] = []
+    var line = name + ":"
+    var first = true
+    for part in parts
+        if first
+            if str.len(part) > 0
+                line = line + " " + part
+            first = false
+        else
+            if str.len(line) + 1 + str.len(part) > HEADER_LINE_SOFT_MAX
+                lines = list.push(lines, line)
+                line = " " + part
+            else
+                line = line + " " + part
+    lines = list.push(lines, line)
+    lines
+
+// The fault of a header no fold can shorten enough, or `None`.  A
+// token longer than the hard limit has no line it fits on.
+fn fold_fault(name: Str, value: Str) -> ?SmtpMessageError
+    for line in fold_lines(name, value)
+        if str.len(line) > HEADER_LINE_HARD_MAX
+            return Some(SmtpHeaderUnfoldable(name, str.len(line)))
+    None
+
+// The fault of one header, the name and the value together.
+fn one_header_fault(h: SmtpHeader) -> ?SmtpMessageError
+    let bad = header_fault(h.name, h.value)
+    if bad != None
+        return bad
+    fold_fault(h.name, h.value)
+
+// The fault of the first bad header in a list.
+fn headers_fault(xs: [SmtpHeader]) -> ?SmtpMessageError
+    for h in xs
+        let bad = one_header_fault(h)
+        if bad != None
+            return bad
+    None
+
+// A byte RFC 2046 allows in a boundary.
+fn boundary_byte(b: Int) -> Bool
+    if b >= 48 and b <= 57
+        return true
+    if b >= 65 and b <= 90
+        return true
+    if b >= 97 and b <= 122
+        return true
+    b == 39 or b == 40 or b == 41 or b == 43 or b == 95
+        or b == 44 or b == 45 or b == 46 or b == 47 or b == 58
+        or b == 61 or b == 63
+
+// The token as a boundary may hold it: the bytes RFC 2046 allows and
+// no more of them than keeps the boundary inside its limit.  A message
+// identifier holds an `@`, which is not one of them.
+fn bounded_token(token: Str) -> Str
+    var out = ""
+    var n = str.len(token)
+    if n > BOUNDARY_BODY_MAX
+        n = BOUNDARY_BODY_MAX
+    var i = 0
+    while i < n
+        let b = str.byte_at_or(token, i, 0)
+        if boundary_byte(b)
+            out = out + str.from_byte(b)
+        else
+            out = out + "-"
+        i = i + 1
+    out
+
+// The token a nested body's boundary is built from.  Two multiparts
+// inside one message need two boundaries, and a body's parts are
+// opened by the boundary of the depth they sit at.
+fn token_at(token: Str, depth: Int) -> Str
+    if depth == 0
+        return token
+    token + "-" + str.from_int(depth)
+
+// `name=value...` for a multipart of this depth.
+fn multipart_type(subtype: Str, token: Str, depth: Int) -> Str
+    "multipart/" + subtype + "; boundary=\"" + boundary(token_at(token, depth)) + "\""
+
+// The type of a related group, naming its root when it has one.
+fn related_type(token: Str, depth: Int, cid: Str) -> Str
+    let base = multipart_type("related", token, depth)
+    if str.len(cid) == 0
+        return base
+    base + "; start=\"" + angled(cid) + "\""
+
+// The type of an attachment, naming the file.
+fn named_type(content_type: Str, filename: Str) -> Str
+    content_type + "; name=\"" + safe_parameter(filename) + "\""
+
+// The media type a part declares, with the parameters its structure
+// needs.
+fn content_type_of(b: SmtpBody, token: Str, depth: Int) -> Str
+    match b
+        SmtpPart(ct, _)                => ct
+        SmtpAttachment(ct, name, _, _) => named_type(ct, name)
+        SmtpAlternative(_)             => multipart_type("alternative", token, depth)
+        SmtpMixed(_)                   => multipart_type("mixed", token, depth)
+        SmtpRelated(cid, _)            => related_type(token, depth, cid)
+
+// The bytes of a part that is not a multipart, and nothing for one
+// that is.
+fn leaf_content(b: SmtpBody) -> [u8]
+    match b
+        SmtpPart(_, content)             => content[:]
+        SmtpAttachment(_, _, _, content) => content[:]
+        // cov: skip — unreachable: both callers return when the body is
+        // a multipart, so a multipart never reaches this fold.
+        SmtpAlternative(_)               => []
+        // cov: skip — unreachable: see the arm above.
+        SmtpMixed(_)                     => []
+        // cov: skip — unreachable: see the arm above.
+        SmtpRelated(_, _)                => []
+
+// Whether a body is several parts rather than one.
+fn multipart(b: SmtpBody) -> Bool
+    match b
+        SmtpPart(_, _)             => false
+        SmtpAttachment(_, _, _, _) => false
+        SmtpAlternative(_)         => true
+        SmtpMixed(_)               => true
+        SmtpRelated(_, _)          => true
+
+// Whether these bytes can travel as they are: every one below 128, no
+// NUL, no lone CR, and no line past the soft limit.  Anything else is
+// base64's, which is the encoding that is right for every byte
+// sequence and never produces a line SMTP would refuse.
+fn needs_base64(content: [u8]) -> Bool
+    var line = 0
+    var i = 0
+    while i < list.len(content)
+        let b = content[i]
+        if b > 127 or b == 0
+            return true
+        if b == 10
+            line = 0
+        else
+            if b == 13
+                if i + 1 < list.len(content) and content[i + 1] == 10
+                    line = line + 1
+                else
+                    return true
+            else
+                line = line + 1
+                if line > PART_LINE_SOFT_MAX
+                    return true
+        i = i + 1
+    false
+
+// The transfer encoding a part's content is written in.
+fn encoding_of(content: [u8]) -> Str
+    if needs_base64(content)
+        return "base64"
+    "7bit"
+
+// `out` with the content as 7-bit text, LF turned into CRLF and a
+// CRLF already present left alone.
+fn put_plain(out: [u8], content: [u8]) -> [u8]
+    var acc = out[:]
+    var after_cr = false
+    for b in content
+        if b == 10 and not after_cr
+            acc = list.push(acc, 13 as u8)
+        acc = list.push(acc, b)
+        after_cr = b == 13
+    acc
+
+// `out` with the content as base64, wrapped inside the line limit.
+fn put_base64(out: [u8], content: [u8]) -> [u8]
+    let text = base64.encode(bytes.from_byte_list(content), B64Standard, B64Padded)
+    var acc = out[:]
+    let n = str.len(text)
+    var at = 0
+    while at < n
+        var stop = at + BASE64_LINE_MAX
+        if stop > n
+            stop = n
+        acc = put_str(acc, str.slice(text, at, stop))
+        acc = put_crlf(acc)
+        at = stop
+    acc
+
+// `out` with one leaf part's content.
+fn put_leaf(out: [u8], content: [u8]) -> [u8]
+    if needs_base64(content)
+        return put_base64(out, content)
+    put_plain(out, content)
+
+// The transfer encoding a root body's bytes are written in, or `""`
+// when nothing has to be said about them.
+//
+// `7bit` is what a reader assumes and what this writer leaves out, and
+// a multipart is never encoded: RFC 2045 § 6 forbids encoding one.  A
+// leaf whose bytes are not 7-bit text goes out as base64, and the field
+// that says so is the one a reader needs — without it the base64 is
+// shown to the person the message was written for.  A nested part says
+// this in its own part headers; a root body has only the message's.
+fn root_encoding(b: SmtpBody) -> Str
+    if multipart(b)
+        return ""
+    let how = encoding_of(leaf_content(b))
+    if how == "7bit"
+        return ""
+    how
+
+// `attachment` for a file the reader saves, `inline` for one it shows
+// in the body — which is the whole of what `with_inline` decides.
+fn disposition_kind(cid: ?Str) -> Str
+    match cid
+        None    => "attachment"
+        Some(_) => "inline"
+
+// The `Content-Disposition` value of a file part.
+fn disposition_line(name: Str, cid: ?Str) -> Str
+    disposition_kind(cid) + "; filename=\"" + safe_parameter(name) + "\""
+
+// A file part's disposition headers, and the `Content-ID` an inline
+// image is referred to by.
+fn disposition_headers(out: [u8], name: Str, cid: ?Str) -> [u8]
+    var acc = out[:]
+    acc = put_header(acc, "Content-Disposition", disposition_line(name, cid))
+    match cid
+        None    => acc
+        Some(c) => put_header(acc, "Content-ID", angled(c))
+
+// The headers a nested part carries.  A multipart has a type and no
+// transfer encoding — RFC 2045 forbids encoding one — and only a file
+// part has a disposition.
+fn put_part_headers(out: [u8], b: SmtpBody, token: Str, depth: Int) -> [u8]
+    var acc = out[:]
+    acc = put_header(acc, "Content-Type", content_type_of(b, token, depth))
+    if multipart(b)
+        return acc
+    acc = put_header(acc, "Content-Transfer-Encoding", encoding_of(leaf_content(b)))
+    put_disposition(acc, b)
+
+// `out` with a file part's disposition, and nothing for any other
+// part.
+fn put_disposition(out: [u8], b: SmtpBody) -> [u8]
+    match b
+        SmtpPart(_, _)                  => out[:]
+        SmtpAttachment(_, name, cid, _) => disposition_headers(out, name, cid)
+        // cov: skip — unreachable: the one caller returns when the body
+        // is a multipart, and only a leaf has a disposition to write.
+        SmtpAlternative(_)              => out[:]
+        // cov: skip — unreachable: see the arm above.
+        SmtpMixed(_)                    => out[:]
+        // cov: skip — unreachable: see the arm above.
+        SmtpRelated(_, _)               => out[:]
+
+// A multipart body: each part opened by the boundary line, and the
+// closing line at the end.
+fn put_multipart(out: [u8], parts: [SmtpBody], token: Str, depth: Int) -> [u8]
+    let mark = boundary(token_at(token, depth))
+    var acc = out[:]
+    for p in parts
+        acc = put_str(acc, "--")
+        acc = put_str(acc, mark)
+        acc = put_crlf(acc)
+        acc = put_part(acc, p, token, depth + 1, false)
+        if not ends_with_crlf(acc)
+            acc = put_crlf(acc)
+    acc = put_str(acc, "--")
+    acc = put_str(acc, mark)
+    acc = put_str(acc, "--")
+    put_crlf(acc)
+
+// One part: its own headers unless it is the root, whose headers the
+// message already carries, and then its content.
+fn put_part(out: [u8], b: SmtpBody, token: Str, depth: Int, root: Bool) -> [u8]
+    var acc = out[:]
+    if not root
+        acc = put_part_headers(acc, b, token, depth)
+        acc = put_crlf(acc)
+    match b
+        SmtpPart(_, content)             => put_leaf(acc, content)
+        SmtpAttachment(_, _, _, content) => put_leaf(acc, content)
+        SmtpAlternative(parts)           => put_multipart(acc, parts, token, depth)
+        SmtpMixed(parts)                 => put_multipart(acc, parts, token, depth)
+        SmtpRelated(_, parts)            => put_multipart(acc, parts, token, depth)
+
+// `Name: value` folded and ended, which is one header on the wire.
+fn put_header(out: [u8], name: Str, value: Str) -> [u8]
+    var acc = put_str(out, fold(name, value))
+    put_crlf(acc)
+
+// One header of a list, when it is not a name and no value at all.
+fn put_optional(out: [SmtpHeader], name: Str, value: Str) -> [SmtpHeader]
+    if str.len(value) == 0
+        return out[:]
+    var acc = out[:]
+    acc = list.push(acc, SmtpHeader { name: name, value: value })
+    acc
+
+// Whether a token occurs inside these bytes.
+fn matches_at(hay: [u8], needle: [u8], at: Int) -> Bool
+    var j = 0
+    while j < list.len(needle)
+        if hay[at + j] != needle[j]
+            return false
+        j = j + 1
+    true
+
+// Whether a token occurs anywhere inside these bytes.
+fn contains_bytes(hay: [u8], needle: [u8]) -> Bool
+    let n = list.len(needle)
+    // cov: skip — unreachable: the only needle is the boundary mark
+    // `bytes_of(boundary(...))` builds, which is `"=_"`, the token and
+    // `"_="` and so can never be empty.
+    if n == 0
+        return true
+    var i = 0
+    while i + n <= list.len(hay)
+        if matches_at(hay, needle, i)
+            return true
+        i = i + 1
+    false
+
+// Whether any leaf under these parts holds the bytes.
+fn leaves_contain(parts: [SmtpBody], mark: [u8]) -> Bool
+    for p in parts
+        if leaf_contains(p, mark)
+            return true
+    false
+
+// Whether a leaf, or anything under a multipart, holds the bytes.
+fn leaf_contains(b: SmtpBody, mark: [u8]) -> Bool
+    match b
+        SmtpPart(_, content)             => contains_bytes(content, mark)
+        SmtpAttachment(_, _, _, content) => contains_bytes(content, mark)
+        SmtpAlternative(parts)           => leaves_contain(parts, mark)
+        SmtpMixed(parts)                 => leaves_contain(parts, mark)
+        SmtpRelated(_, parts)            => leaves_contain(parts, mark)
+
+// A boundary that occurs inside one of its own parts, or `None`.  One
+// that did would end that part early and the rest of the attachment
+// would be read as headers.
+fn parts_collision(token: Str, parts: [SmtpBody], depth: Int) -> ?SmtpMessageError
+    let mark = bytes_of(boundary(token_at(token, depth)))
+    if leaves_contain(parts, mark)
+        return Some(SmtpBoundaryCollides(token))
+    for p in parts
+        let inner = collision_fault(token, p, depth + 1)
+        if inner != None
+            return inner
+    None
+
+// The collision fault of a body, or `None` when it has none.
+fn collision_fault(token: Str, b: SmtpBody, depth: Int) -> ?SmtpMessageError
+    match b
+        SmtpPart(_, _)             => None
+        SmtpAttachment(_, _, _, _) => None
+        SmtpAlternative(parts)     => parts_collision(token, parts, depth)
+        SmtpMixed(parts)           => parts_collision(token, parts, depth)
+        SmtpRelated(_, parts)      => parts_collision(token, parts, depth)
+
+// Why one media type could not be written, or `None`.
+fn type_fault(content_type: Str) -> ?SmtpMessageError
+    match mimetype.parse(content_type)
+        Ok(_)  => None
+        Err(e) => Some(SmtpBadContentType(e))
+
+// The fault of the first bad type under these parts.
+fn all_types_fault(parts: [SmtpBody]) -> ?SmtpMessageError
+    for p in parts
+        let bad = types_fault(p)
+        if bad != None
+            return bad
+    None
+
+// The fault of the first bad media type in a body.
+fn types_fault(b: SmtpBody) -> ?SmtpMessageError
+    match b
+        SmtpPart(ct, _)             => type_fault(ct)
+        SmtpAttachment(ct, _, _, _) => type_fault(ct)
+        SmtpAlternative(parts)      => all_types_fault(parts)
+        SmtpMixed(parts)            => all_types_fault(parts)
+        SmtpRelated(_, parts)       => all_types_fault(parts)
+
+// Every header the message carries, in the order RFC 5322 § 3.6 lists
+// them, with the values exactly as they will be written.
+fn message_headers(m: SmtpMessage, token: Str) -> [SmtpHeader]
+    var out: [SmtpHeader] = []
+    out = list.push(out, SmtpHeader { name: "From", value: m.from })
+    out = put_optional(out, "To", str.join(m.to, ", "))
+    out = put_optional(out, "Cc", str.join(m.cc, ", "))
+    out = put_optional(out, "Reply-To", optional_text(m.reply_to))
+    out = list.push(out, SmtpHeader { name: "Subject", value: written_value(m.subject) })
+    out = list.push(out, SmtpHeader { name: "Date",
+                                      value: date_text(m.date, m.date_offset_minutes) })
+    out = list.push(out, SmtpHeader { name: "Message-ID", value: angled(m.message_id) })
+    out = put_optional(out, "In-Reply-To", optional_thread(m.in_reply_to))
+    out = put_optional(out, "References", references_text(m.references))
+    list.append(out, list.map(m.extra, h => SmtpHeader { name: h.name, value: written_value(h.value) }))
+    out = list.push(out, SmtpHeader { name: "MIME-Version", value: "1.0" })
+    out = list.push(out, SmtpHeader { name: "Content-Type",
+                                      value: content_type_of(m.body, token, 0) })
+    let how = root_encoding(m.body)
+    if str.len(how) > 0
+        out = list.push(out, SmtpHeader { name: "Content-Transfer-Encoding",
+                                          value: how })
+    out
+
+// Why a message could not be rendered, or `None`.
+fn message_fault(m: SmtpMessage, headers: [SmtpHeader]) -> ?SmtpMessageError
+    if list.len(envelope_recipients(m)) == 0
+        return Some(SmtpNoRecipients)
+    let from_bad = address_fault(m.envelope_from)
+    if from_bad != None
+        return from_bad
+    let envelope_bad = addresses_fault(m.envelope_to)
+    if envelope_bad != None
+        return envelope_bad
+    let to_bad = addresses_fault(m.to)
+    if to_bad != None
+        return to_bad
+    let cc_bad = addresses_fault(m.cc)
+    if cc_bad != None
+        return cc_bad
+    let reply_bad = optional_address_fault(m.reply_to)
+    if reply_bad != None
+        return reply_bad
+    let header_bad = headers_fault(headers)
+    if header_bad != None
+        return header_bad
+    let type_bad = types_fault(m.body)
+    if type_bad != None
+        return type_bad
+    collision_fault(m.message_id, m.body, 0)
+
+// One address as the list the envelope and the header hold.
+fn one_address(address: Str) -> [Str]
+    let trimmed = str.trim(address)
+    if str.len(trimmed) == 0
+        return []
+    [trimmed]
+
+// The media type an attachment carries: the caller's, or the one the
+// filename's extension names, or the type for bytes nothing knows.
+fn attachment_type(filename: Str, given: Str) -> Str
+    if str.len(given) > 0
+        return given
+    let guessed = mimeext.type_for_name(filename)
+    if str.len(guessed) == 0
+        return "application/octet-stream"
+    guessed
+
+// `added` after `b`, as a `multipart/mixed` when `b` was not one.
+fn appended(b: SmtpBody, added: SmtpBody) -> SmtpBody
+    match b
+        SmtpMixed(parts) => SmtpMixed(list.concat(parts, [added]))
+        _                => SmtpMixed([b, added])
+
+// The related group `added` belongs to.  The root of a related group
+// is its first part unless a `Content-ID` says otherwise, so the group
+// this builds carries none and the image is named by its own.
+fn related_to(b: SmtpBody, added: SmtpBody) -> SmtpBody
+    match b
+        SmtpRelated(cid, parts) => SmtpRelated(cid, list.concat(parts, [added]))
+        _                       => SmtpRelated("", [b, added])
+
 // A minimal message: one sender, one recipient, a subject and a plain
 // text body, with the envelope derived from the headers.
 //
@@ -116,7 +836,13 @@ pub const HEADER_LINE_HARD_MAX = 998
 // ```
 pub fn message(from: Str, to: Str, subject: Str, text: [u8], message_id: Str, date: CivilDateTime,
                offset_minutes: Int) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.message")
+    let recipients = one_address(to)
+    SmtpMessage { envelope_from: from, envelope_to: recipients, from: from,
+                  to: recipients, cc: [], reply_to: None, subject: subject,
+                  message_id: message_id, date: date,
+                  date_offset_minutes: offset_minutes, in_reply_to: None,
+                  references: [], extra: [],
+                  body: SmtpPart("text/plain; charset=utf-8", text) }
 
 // Add a blind recipient: the envelope grows and no header changes.
 //
@@ -130,7 +856,13 @@ pub fn message(from: Str, to: Str, subject: Str, text: [u8], message_id: Str, da
 //     smtpmsg.with_bcc(m, "audit@example.com")
 // ```
 pub fn with_bcc(m: SmtpMessage, address: Str) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_bcc")
+    SmtpMessage { envelope_from: m.envelope_from,
+                  envelope_to: list.concat(m.envelope_to, [address]),
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: m.body }
 
 // Add a visible recipient: the envelope and the `To:` header both
 // grow.
@@ -142,7 +874,14 @@ pub fn with_bcc(m: SmtpMessage, address: Str) -> SmtpMessage []
 //     smtpmsg.with_to(m, "c@example.com")
 // ```
 pub fn with_to(m: SmtpMessage, address: Str) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_to")
+    SmtpMessage { envelope_from: m.envelope_from,
+                  envelope_to: list.concat(m.envelope_to, [address]),
+                  from: m.from, to: list.concat(m.to, [address]), cc: m.cc,
+                  reply_to: m.reply_to, subject: m.subject,
+                  message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: m.body }
 
 // Add a carbon copy: the envelope and the `Cc:` header both grow.
 //
@@ -153,7 +892,14 @@ pub fn with_to(m: SmtpMessage, address: Str) -> SmtpMessage []
 //     smtpmsg.with_cc(m, "d@example.com")
 // ```
 pub fn with_cc(m: SmtpMessage, address: Str) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_cc")
+    SmtpMessage { envelope_from: m.envelope_from,
+                  envelope_to: list.concat(m.envelope_to, [address]),
+                  from: m.from, to: m.to, cc: list.concat(m.cc, [address]),
+                  reply_to: m.reply_to, subject: m.subject,
+                  message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: m.body }
 
 // A plain-text and an HTML rendering of the same message.
 //
@@ -168,7 +914,14 @@ pub fn with_cc(m: SmtpMessage, address: Str) -> SmtpMessage []
 //     smtpmsg.with_alternative(m, text, html)
 // ```
 pub fn with_alternative(m: SmtpMessage, text: [u8], html: [u8]) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_alternative")
+    let body = SmtpAlternative([SmtpPart("text/plain; charset=utf-8", text),
+                                SmtpPart("text/html; charset=utf-8", html)])
+    SmtpMessage { envelope_from: m.envelope_from, envelope_to: m.envelope_to,
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: body }
 
 // Attach a file.
 //
@@ -184,7 +937,14 @@ pub fn with_alternative(m: SmtpMessage, text: [u8], html: [u8]) -> SmtpMessage [
 // ```
 pub fn with_attachment(m: SmtpMessage, filename: Str, content_type: Str,
                        content: [u8]) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_attachment")
+    let part = SmtpAttachment(attachment_type(filename, content_type), filename,
+                              None, content)
+    SmtpMessage { envelope_from: m.envelope_from, envelope_to: m.envelope_to,
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: appended(m.body, part) }
 
 // Attach an image the HTML part refers to by `cid:`.
 //
@@ -199,7 +959,13 @@ pub fn with_attachment(m: SmtpMessage, filename: Str, content_type: Str,
 //     smtpmsg.with_inline(m, "logo.png", "logo@example.com", data)
 // ```
 pub fn with_inline(m: SmtpMessage, filename: Str, cid: Str, content: [u8]) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_inline")
+    let part = SmtpAttachment(attachment_type(filename, ""), filename, Some(cid), content)
+    SmtpMessage { envelope_from: m.envelope_from, envelope_to: m.envelope_to,
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: m.extra, body: related_to(m.body, part) }
 
 // Set the thread this message belongs to.
 //
@@ -215,7 +981,12 @@ pub fn with_inline(m: SmtpMessage, filename: Str, cid: Str, content: [u8]) -> Sm
 //     smtpmsg.in_thread(m, parent, ancestry)
 // ```
 pub fn in_thread(m: SmtpMessage, parent_id: Str, ancestry: [Str]) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.in_thread")
+    SmtpMessage { envelope_from: m.envelope_from, envelope_to: m.envelope_to,
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: Some(parent_id), references: ancestry,
+                  extra: m.extra, body: m.body }
 
 // Add a header field of the caller's own.
 //
@@ -226,7 +997,13 @@ pub fn in_thread(m: SmtpMessage, parent_id: Str, ancestry: [Str]) -> SmtpMessage
 //     smtpmsg.with_header(m, "Auto-Submitted", "auto-generated")
 // ```
 pub fn with_header(m: SmtpMessage, name: Str, value: Str) -> SmtpMessage []
-    todo("smtp-nv.smtpmsg.with_header")
+    SmtpMessage { envelope_from: m.envelope_from, envelope_to: m.envelope_to,
+                  from: m.from, to: m.to, cc: m.cc, reply_to: m.reply_to,
+                  subject: m.subject, message_id: m.message_id, date: m.date,
+                  date_offset_minutes: m.date_offset_minutes,
+                  in_reply_to: m.in_reply_to, references: m.references,
+                  extra: list.concat(m.extra, [SmtpHeader { name: name, value: value }]),
+                  body: m.body }
 
 // The whole message as bytes, headers and body, with CRLF line
 // endings.
@@ -243,7 +1020,15 @@ pub fn with_header(m: SmtpMessage, name: Str, value: Str) -> SmtpMessage []
 //     smtpmsg.render(m)
 // ```
 pub fn render(m: SmtpMessage) -> Result<[u8], SmtpMessageError> []
-    todo("smtp-nv.smtpmsg.render")
+    let headers = message_headers(m, m.message_id)
+    let bad = message_fault(m, headers)
+    match bad
+        Some(e) => Err(e)
+        None    =>
+            var out: [u8] = []
+            out = put_headers(out, headers)
+            out = put_crlf(out)
+            Ok(put_part(out, m.body, m.message_id, 0, true))
 
 // Every address the envelope carries: `To`, `Cc` and the blind
 // recipients, deduplicated.
@@ -259,7 +1044,11 @@ pub fn render(m: SmtpMessage) -> Result<[u8], SmtpMessageError> []
 //     smtpmsg.envelope_recipients(m)
 // ```
 pub fn envelope_recipients(m: SmtpMessage) -> [Str] []
-    todo("smtp-nv.smtpmsg.envelope_recipients")
+    var out: [Str] = []
+    for a in m.envelope_to
+        if not list.contains(out, a)
+            out = list.push(out, a)
+    out
 
 // RFC 5322 § 3.3's date: `Tue, 1 Jul 2003 10:52:37 +0200`.
 //
@@ -280,7 +1069,7 @@ pub fn envelope_recipients(m: SmtpMessage) -> [Str] []
 //             println(smtpmsg.date_header(dt, 0))
 // ```
 pub fn date_header(dt: CivilDateTime, offset_minutes: Int) -> Str []
-    todo("smtp-nv.smtpmsg.date_header")
+    date_text(dt, offset_minutes)
 
 // A header value's encoded-word form, for one that is not ASCII.
 //
@@ -297,7 +1086,7 @@ pub fn date_header(dt: CivilDateTime, offset_minutes: Int) -> Str []
 //     println(smtpmsg.encoded_word("hello"))
 // ```
 pub fn encoded_word(value: Str) -> Str []
-    todo("smtp-nv.smtpmsg.encoded_word")
+    str.join(encoded_words(value), " ")
 
 // True when a header value needs encoding: it has a byte above 127, or
 // it is longer than the soft limit.
@@ -309,7 +1098,9 @@ pub fn encoded_word(value: Str) -> Str []
 //     println("${smtpmsg.needs_encoding("hello")}")
 // ```
 pub fn needs_encoding(value: Str) -> Bool []
-    todo("smtp-nv.smtpmsg.needs_encoding")
+    if has_high_byte(value)
+        return true
+    str.len(value) > HEADER_LINE_SOFT_MAX
 
 // Why a header value may not be written, or `None`.
 //
@@ -328,7 +1119,11 @@ pub fn needs_encoding(value: Str) -> Bool []
 //         None    => println("fine")
 // ```
 pub fn header_fault(name: Str, value: Str) -> ?SmtpMessageError []
-    todo("smtp-nv.smtpmsg.header_fault")
+    if not header_name_ok(name)
+        return Some(SmtpBadHeaderName(name))
+    if has_newline(value)
+        return Some(SmtpNewlineInHeader(name))
+    None
 
 // A header line folded to the soft limit, with continuation lines
 // indented.
@@ -340,7 +1135,7 @@ pub fn header_fault(name: Str, value: Str) -> ?SmtpMessageError []
 //     println(smtpmsg.fold("Subject", "hello"))
 // ```
 pub fn fold(name: Str, value: Str) -> Str []
-    todo("smtp-nv.smtpmsg.fold")
+    str.join(fold_lines(name, value), "\r\n")
 
 // A MIME boundary for a multipart body, from a caller-supplied token.
 //
@@ -357,7 +1152,14 @@ pub fn fold(name: Str, value: Str) -> Str []
 //     println(smtpmsg.boundary("abc123"))
 // ```
 pub fn boundary(token: Str) -> Str []
-    todo("smtp-nv.smtpmsg.boundary")
+    "=_" + bounded_token(token) + "_="
+
+// `out` with every header of a list.
+fn put_headers(out: [u8], xs: [SmtpHeader]) -> [u8]
+    var acc = out[:]
+    for h in xs
+        acc = put_header(acc, h.name, h.value)
+    acc
 
 // Why a message could not be rendered.
 pub enum SmtpMessageError
@@ -379,6 +1181,10 @@ pub enum SmtpMessageError
     // could not break — a single unbroken token.
     SmtpHeaderUnfoldable(name: Str, len: Int)
 
+// A refused media type, in the words of the module that refused it.
+fn content_type_message(cause: MimeError) -> Str
+    "the content type was refused: " + cause.message()
+
 // The one-line reading, for a log or a person.
 //
 // ```novo
@@ -390,4 +1196,18 @@ pub enum SmtpMessageError
 // ```
 impl Error for SmtpMessageError
     fn message(self) -> Str
-        todo("smtp-nv.smtpmsg.MessageError.message")
+        match self
+            SmtpNewlineInHeader(name)       =>
+                "a CR or an LF in the ${name} header would begin another header"
+            SmtpBadHeaderName(name)         =>
+                "`${name}` is not a header field name"
+            SmtpBadAddress(address)         =>
+                "`${address}` has no `@` or has a control character in it"
+            SmtpNoRecipients                =>
+                "no recipients: the server would accept the message and deliver it to nobody"
+            SmtpBoundaryCollides(token)     =>
+                "the boundary built from `${token}` occurs inside a part and would end it early"
+            SmtpBadContentType(cause)       =>
+                content_type_message(cause)
+            SmtpHeaderUnfoldable(name, len) =>
+                "a ${len}-byte token in the ${name} header has nowhere to fold"

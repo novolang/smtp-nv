@@ -2,10 +2,6 @@
 // is not the headers, and a session over a transport that performs
 // nothing.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: smtp-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE COMPILER MAKES THE FIRST ASSERTION.  `SmtpTape` implements
 // `SmtpTransport[]` — a transport over a recorded transcript that
 // reads nothing and writes nothing — and the functions driving a
@@ -20,6 +16,7 @@ use civil
 use smtpmsg
 use smtpsend
 use smtptrans
+use smtpauth
 
 // A transport over a transcript.  It performs nothing: the bytes are
 // already in memory, so there is no socket and no TLS library under

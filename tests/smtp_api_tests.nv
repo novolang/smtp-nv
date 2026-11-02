@@ -1,0 +1,2229 @@
+// smtp_api_tests.nv — the rest of the interface, path by path: every
+// verb the codec can write, every reply shape it refuses, every way a
+// body part is built, every state a session can be caught in, and every
+// transport failure a step has to report.
+//
+// WHY THIS FILE EXISTS.  The three suites beside it pin the rules a
+// user reads about — dot-stuffing, CRLF, the continuation character,
+// the class of a code — over whole conversations.  What they do not do
+// is walk the interface's own surface: a command variant no test ever
+// sends, an arm the match needs for exhaustiveness, a defensive bound
+// in a helper.  This file is that walk.  A line under `src/` that no
+// test runs is a line the publish gate refuses, and a line that cannot
+// be run — a state no step ever answers, a bound the only caller never
+// reaches — carries a `// cov: skip` marker naming why, in the file it
+// sits in.
+//
+// THE SESSIONS HERE ARE BUILT, NOT CONVERSED INTO.  `SmtpSession` and
+// `SmtpSessionOptions` have open fields, so a test that needs a session
+// in `SmtpSecured` writes one there rather than arranging four steps to
+// arrive.  That is the only way to reach a step's failure arms: a tape
+// that answers the greeting will never answer the greeting twice, and a
+// conversation cannot be asked to fail at its ninth command.  Where a
+// conversation is the thing being tested it is still driven end to end,
+// with `SmtpScript` standing in for the socket.
+//
+// SIX TRANSPORTS, EACH ONE MODE.  `SmtpScript` answers with bytes;
+// `SmtpUnwritable` refuses to send; `SmtpMute` never answers, and is
+// either a deadline or a break; `SmtpNoBody` takes every command and
+// refuses the body; `SmtpNoContinue` takes a command and refuses the
+// bare base64 line of an AUTH exchange; `SmtpRefuses` takes every
+// command but one, which is how a step's second write is the one that
+// fails.  All six perform nothing — `SmtpTransport[]` — so nothing
+// here needs a socket but the two tests at the end, which ask a live
+// `SmtpTcp` to do the two things a recorded transport cannot: write to
+// a socket, and be told by one that the socket is gone.
+
+use std.test
+use std.bytes
+use std.list
+use std.net
+use base64
+use civil
+use smtpauth
+use smtpmsg
+use smtpsend
+use smtptrans
+use smtpwire
+
+// ── the transports ────────────────────────────────────────────────────
+
+// A transcript, returned whole on every read.
+struct SmtpScript
+    incoming: Bytes
+    encrypted: Bool
+
+// A transport that cannot write.  Every step's first act is a write, so
+// this is what reaches the write half of every step.
+struct SmtpUnwritable
+    why: Str
+
+// A transport under a peer that never answers.  The field is the mode:
+// a deadline is `SmtpTimedOut` and a break is `SmtpConnectionFailed`,
+// which are different verdicts for the caller.
+struct SmtpMute
+    times_out: Bool
+
+// A transport that takes commands and refuses the message body.  The
+// body is the send that ends with the terminating dot, which is how a
+// stateless transport recognises it.
+struct SmtpNoBody
+    incoming: Bytes
+
+// A transport that takes a command and refuses the line that answers a
+// `334` — the bare base64 of an AUTH exchange, which is not a command
+// and does not begin with one.
+struct SmtpNoContinue
+    incoming: Bytes
+
+// A transport that takes every command but the one named, which is the
+// second write of a two-write step.
+struct SmtpRefuses
+    incoming: Bytes
+    verb: Str
+
+impl SmtpTransport[] for SmtpScript
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        Ok(bytes.len(data))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        Ok(bytes.clone(self.incoming))
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        self.encrypted
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+impl SmtpTransport[] for SmtpUnwritable
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        Err(IoOther(self.why))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        Ok(bytes.from_str(""))
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        false
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+impl SmtpTransport[] for SmtpMute
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        Ok(bytes.len(data))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        if self.times_out
+            Err(IoTimedOut)
+        else
+            Err(IoBrokenPipe)
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        false
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+impl SmtpTransport[] for SmtpNoBody
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        let text = bytes.byte_list_to_str(bytes.to_byte_list(data))
+        if str.ends_with(text, "\r\n.\r\n")
+            Err(IoOther("the body was refused"))
+        else
+            Ok(bytes.len(data))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        Ok(bytes.clone(self.incoming))
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        false
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+impl SmtpTransport[] for SmtpNoContinue
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        let text = bytes.byte_list_to_str(bytes.to_byte_list(data))
+        if str.contains(text, "AUTH ")
+            Ok(bytes.len(data))
+        else
+            Err(IoOther("the authentication line was refused"))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        Ok(bytes.clone(self.incoming))
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        false
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+impl SmtpTransport[] for SmtpRefuses
+    fn smtp_send(self, data: Bytes) -> Result<Int, IoError>
+        let text = bytes.byte_list_to_str(bytes.to_byte_list(data))
+        if str.contains(text, self.verb)
+            Err(IoOther("the " + self.verb + " was refused"))
+        else
+            Ok(bytes.len(data))
+
+    fn smtp_recv(self, max: Int) -> Result<Bytes, IoError>
+        Ok(bytes.clone(self.incoming))
+
+    fn smtp_upgrade(self, hostname: Str) -> Result<SmtpTls, IoError>
+        Ok(SmtpTls { conn: 0, hostname: hostname })
+
+    fn smtp_is_tls(self) -> Bool
+        false
+
+    fn smtp_close(self) -> ?IoError
+        None
+
+// ── the value fixtures ────────────────────────────────────────────────
+
+fn a_date() -> CivilDateTime
+    match civil.date(2026, 9, 11)
+        Err(_) => civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+        Ok(d)  => civil.datetime(d, civil.midnight())
+
+fn a_message() -> SmtpMessage
+    smtpmsg.message("sender@example.com", "first@example.com", "hello",
+                    bytes.to_byte_list(bytes.from_str("a body")),
+                    "id-1@example.com", a_date(), 0)
+
+fn no_caps() -> SmtpCapabilities
+    smtpwire.no_capabilities()
+
+// A capability list with what a test needs and nothing else.
+fn caps_with(pipelining: Bool, max_size: Int, mechanisms: [Str]) -> SmtpCapabilities
+    SmtpCapabilities { greeting: "smtp.example.com", starttls: true,
+                       pipelining: pipelining, smtputf8: false,
+                       eight_bit_mime: true, max_size: max_size,
+                       auth_mechanisms: mechanisms, other: [] }
+
+// The options a session over a cleartext fixture needs: a caller that
+// means to send a password over a clear wire has to say so.
+fn open_options() -> SmtpSessionOptions
+    SmtpSessionOptions { ehlo_domain: "client.example.com", require_tls: false,
+                         require_safe_auth: false, pipelining: true,
+                         command_timeout_ms: 300000, data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX,
+                         max_reply_lines: smtpwire.reader().max_lines }
+
+// The options every door is shut on, except PIPELINING.
+fn strict_options() -> SmtpSessionOptions
+    SmtpSessionOptions { ehlo_domain: "client.example.com", require_tls: true,
+                         require_safe_auth: true, pipelining: true,
+                         command_timeout_ms: 300000, data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX,
+                         max_reply_lines: smtpwire.reader().max_lines }
+
+// A session put where a test needs it: at `state`, with no capability
+// list, an empty reader and options that refuse nothing.
+fn at(state: SmtpSessionState) -> SmtpSession
+    SmtpSession { state: state, options: open_options(), reader: smtpwire.reader(),
+                  capabilities: no_caps(), tls: false, accepted: [], refused: [] }
+
+fn with_caps(state: SmtpSessionState, c: SmtpCapabilities) -> SmtpSession
+    SmtpSession { state: state, options: open_options(), reader: smtpwire.reader(),
+                  capabilities: c, tls: false, accepted: [], refused: [] }
+
+fn with_options(state: SmtpSessionState, o: SmtpSessionOptions) -> SmtpSession
+    SmtpSession { state: state, options: o, reader: smtpwire.reader(),
+                  capabilities: no_caps(), tls: false, accepted: [], refused: [] }
+
+fn with_reader(state: SmtpSessionState, r: SmtpReader) -> SmtpSession
+    SmtpSession { state: state, options: open_options(), reader: r,
+                  capabilities: no_caps(), tls: false, accepted: [], refused: [] }
+
+// A reader already holding `text`, which is a reply that arrived but has
+// not been consumed.  A step reads it without the transport being asked
+// for anything, which is how a later read in the same step is made to be
+// the one that fails.
+//
+// `feed` is feed-and-take: it answers with the first reply it completed,
+// and the reader it hands back is already past it.  The offset goes back
+// to zero here so that the test's own take is the one that consumes it —
+// and so that every reply in `text` is there to be read in order.
+fn holding(text: Str) -> SmtpReader
+    match smtpwire.feed(smtpwire.reader(), str_to_bytes(text))
+        Err(_)  => smtpwire.reader()
+        Ok(got) =>
+            let r = got.reader
+            SmtpReader { pending: r.pending, offset: 0,
+                         max_line: r.max_line, max_lines: r.max_lines }
+
+fn str_to_bytes(s: Str) -> [u8]
+    var out: [u8] = list.map(list.range(0, str.len(s)), i => str.byte_at_or(s, i, 0) as u8)
+    out
+
+fn as_text(raw: [u8]) -> Str
+    bytes.byte_list_to_str(raw)
+
+// `n` bytes of one letter: a line of a chosen width, or a token of a
+// chosen length.
+fn filler(n: Int) -> Str
+    str.repeat("a", n)
+
+// The names RFC 5322 writes a month and a weekday with, in calendar
+// order, so a test over the twelve and the seven is a loop.
+fn month_names() -> [Str]
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn weekday_names() -> [Str]
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+// The bytes an encoded word carries, decoded back.  A word is
+// `=?utf-8?B?` + base64 + `?=`, and base64 holds no space, so a test
+// may split the word list on spaces first.
+fn decoded_word(word: Str) -> Str
+    match base64.decode(str.slice(word, 10, str.len(word) - 2), B64Standard)
+        Err(_)  => "?"
+        Ok(raw) => bytes.byte_list_to_str(bytes.to_byte_list(raw))
+
+// A message with every address chosen by the test and nothing else in
+// the way: the envelope, the three header lists and the optional reply
+// address, which is the order `message_fault` checks them in.
+fn addressed(envelope_from: Str, envelope_to: [Str], to: [Str], cc: [Str],
+             reply_to: ?Str) -> SmtpMessage
+    SmtpMessage { envelope_from: envelope_from, envelope_to: envelope_to,
+                  from: "sender@example.com", to: to, cc: cc,
+                  reply_to: reply_to, subject: "hello",
+                  message_id: "id-1@example.com", date: a_date(),
+                  date_offset_minutes: 0, in_reply_to: None, references: [],
+                  extra: [],
+                  body: SmtpPart("text/plain; charset=utf-8",
+                                 str_to_bytes("a body")) }
+
+// A message whose body a test chooses, with every address good enough
+// to pass.
+fn body_message(id: Str, body: SmtpBody) -> SmtpMessage
+    SmtpMessage { envelope_from: "sender@example.com",
+                  envelope_to: ["first@example.com"],
+                  from: "sender@example.com", to: ["first@example.com"],
+                  cc: [], reply_to: None, subject: "hello", message_id: id,
+                  date: a_date(), date_offset_minutes: 0, in_reply_to: None,
+                  references: [], extra: [], body: body }
+
+// A session assembled where a test needs it, out of the four things a
+// step's behaviour depends on.
+fn prepared(state: SmtpSessionState, o: SmtpSessionOptions, r: SmtpReader,
+            c: SmtpCapabilities) -> SmtpSession
+    SmtpSession { state: state, options: o, reader: r, capabilities: c,
+                  tls: false, accepted: [], refused: [] }
+
+// The same session over an encrypted transport, which is what decides
+// whether a cleartext mechanism is safe to use.
+fn encrypted(s: SmtpSession) -> SmtpSession
+    SmtpSession { state: s.state, options: s.options, reader: s.reader,
+                  capabilities: s.capabilities, tls: true,
+                  accepted: s.accepted, refused: s.refused }
+
+// The options a caller that may put a password on a cleartext wire has
+// to ask for by name: TLS off and `require_safe_auth` still on.
+fn unsafe_options() -> SmtpSessionOptions
+    SmtpSessionOptions { ehlo_domain: "client.example.com", require_tls: false,
+                         require_safe_auth: true, pipelining: true,
+                         command_timeout_ms: 300000, data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX,
+                         max_reply_lines: 64 }
+
+// The same, with PIPELINING off: one command in flight at a time, and
+// a reply read between every pair.
+fn sequential_options() -> SmtpSessionOptions
+    SmtpSessionOptions { ehlo_domain: "client.example.com", require_tls: false,
+                         require_safe_auth: false, pipelining: false,
+                         command_timeout_ms: 300000, data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX,
+                         max_reply_lines: 64 }
+
+// Options whose EHLO domain would turn one command into two.
+fn crlf_domain_options() -> SmtpSessionOptions
+    SmtpSessionOptions { ehlo_domain: "client\r\nevil.example.com",
+                         require_tls: false, require_safe_auth: false,
+                         pipelining: true, command_timeout_ms: 300000,
+                         data_timeout_ms: 600000,
+                         max_line: smtpwire.SMTP_LINE_MAX,
+                         max_reply_lines: 64 }
+
+// ── the codec, verb by verb ───────────────────────────────────────────
+
+@test
+fn test_every_verb_this_client_can_send_has_its_own_encoding() [io]
+    // A command the client can build and the codec cannot write is a
+    // hole in the interface, and the ones no conversation reaches are
+    // exactly the ones that were never sent by a test.
+    test.case("HELO, the fallback EHLO")
+    match smtpwire.encode(SmtpHelo("client.example.com"))
+        Err(_)  => test.fail("the codec refused HELO")
+        Ok(raw) => test.assert_eq_str(as_text(raw), "HELO client.example.com\r\n")
+
+    test.case("NOOP")
+    match smtpwire.encode(SmtpNoop)
+        Err(_)  => test.fail("the codec refused NOOP")
+        Ok(raw) => test.assert_eq_str(as_text(raw), "NOOP\r\n")
+
+    test.case("and the dot that ends a message")
+    match smtpwire.encode(SmtpEndOfData)
+        Err(_)  => test.fail("the codec refused the terminator")
+        Ok(raw) => test.assert_eq_str(as_text(raw), ".\r\n")
+
+@test
+fn test_a_group_may_pipeline_only_when_no_member_is_a_barrier() [io]
+    // RFC 2920 § 3.1's list.  The three that no conversation here sends
+    // are the three a caller might: HELO, a NOOP keepalive, and RSET.
+    test.case("HELO is a barrier even though EHLO's reply is not waited for twice")
+    test.assert(not smtpwire.may_pipeline([SmtpHelo("client.example.com")]))
+
+    test.case("STARTTLS, because the answer changes the connection")
+    test.assert(not smtpwire.may_pipeline([SmtpStartTls]))
+
+    test.case("AUTH, which is a conversation of its own")
+    test.assert(not smtpwire.may_pipeline([SmtpAuth("PLAIN", None)]))
+
+    test.case("and the line that answers a prompt")
+    test.assert(not smtpwire.may_pipeline([SmtpAuthContinue("dXNlcg==")]))
+
+    test.case("QUIT, where nothing follows")
+    test.assert(not smtpwire.may_pipeline([SmtpQuit]))
+
+    test.case("while these may travel together")
+    test.assert(smtpwire.may_pipeline([SmtpEndOfData]))
+    test.assert(smtpwire.may_pipeline([SmtpRset]))
+    test.assert(smtpwire.may_pipeline([SmtpNoop]))
+
+@test
+fn test_a_command_the_codec_cannot_frame_says_which_byte_is_wrong() [io]
+    test.case("a CR in an argument would end the command early")
+    match smtpwire.encode(SmtpEhlo("evil\r\nRCPT TO:<a@b>"))
+        Ok(_)  => test.fail("the codec wrote a command with a CR in it")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a CR or LF in the domain would make one command into two")
+
+    test.case("and a line past 512 bytes has nowhere to go")
+    let long = filler(600)
+    let want = "a command line of " + str.from_int(str.len(long) + 7) +
+               " bytes is longer than SMTP's 512"
+    match smtpwire.encode(SmtpEhlo(long))
+        Ok(_)  => test.fail("the codec wrote a command longer than a command line")
+        Err(e) => test.assert_eq_str(e.message(), want)
+
+@test
+fn test_a_reply_that_is_not_a_reply_is_refused_at_the_byte_that_is_wrong() [io]
+    // Every arm of the shape check, reached by the byte that breaks it,
+    // and each one naming the offset it gave up at — a caller logging
+    // where the server stopped making sense needs the number.
+    test.case("a line with no code in it at all")
+    match smtpwire.parse_reply(str_to_bytes("\r\n"))
+        Ok(_)  => test.fail("an empty line parsed as a reply")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a reply line is three digits and a space or a hyphen")
+
+    test.case("a code with a letter in it")
+    match smtpwire.parse_reply(str_to_bytes("2x0 ok\r\n"))
+        Ok(_)  => test.fail("a non-digit code parsed as a reply")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a reply line is three digits and a space or a hyphen")
+
+    test.case("a code with no separator after it")
+    match smtpwire.parse_reply(str_to_bytes("250ok\r\n"))
+        Ok(_)  => test.fail("a reply line with no separator parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a reply line is three digits and a space or a hyphen")
+
+    test.case("a second line carrying a different code")
+    // Both lines are well formed and the second one opens a reply of
+    // its own: the first line said 250 and never finished saying it,
+    // so the offset is where the second line begins.
+    match smtpwire.parse_reply(str_to_bytes("250-one\r\n251 two\r\n"))
+        Ok(_)  => test.fail("two replies parsed as one")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 9: a reply line is three digits and a space or a hyphen")
+
+    test.case("a code no reply may carry")
+    match smtpwire.parse_reply(str_to_bytes("999 ok\r\n"))
+        Ok(_)  => test.fail("a code outside 200..599 parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "999 is not a reply code — they run from 200 to 599")
+
+    test.case("and a buffer with no complete line in it at all")
+    match smtpwire.parse_reply(str_to_bytes("250"))
+        Ok(_)  => test.fail("an unterminated line parsed as a reply")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 3: a reply line is three digits and a space or a hyphen")
+
+    test.case("a line that is one byte short of a separator is never read as one")
+    match smtpwire.parse_reply(str_to_bytes("250\r\n"))
+        Ok(_)  => test.fail("a line with no separator byte parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a reply line is three digits and a space or a hyphen")
+
+@test
+fn test_a_reply_line_longer_than_smtp_allows_is_refused_with_its_length() [io]
+    let wide = filler(1200)
+
+    test.case("an unfinished line is measured too, so it is not waited for")
+    match smtpwire.parse_reply(str_to_bytes(wide))
+        Ok(_)  => test.fail("a 1200-byte line without an ending parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a line of 1200 bytes is longer than SMTP's 1000")
+
+    test.case("and a finished one is refused by its width")
+    match smtpwire.parse_reply(str_to_bytes(wide + "\r\n"))
+        Ok(_)  => test.fail("a 1202-byte line parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a line of 1202 bytes is longer than SMTP's 1000")
+
+    test.case("while a line that is merely long is refused for its shape")
+    let long = filler(600)
+    match smtpwire.parse_reply(str_to_bytes(long))
+        Ok(_)  => test.fail("a 600-byte line without an ending parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 600: a reply line is three digits and a space or a hyphen")
+
+    test.case("the same line ended is refused at its first byte")
+    match smtpwire.parse_reply(str_to_bytes(long + "\r\n"))
+        Ok(_)  => test.fail("a 602-byte line parsed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "at 0: a reply line is three digits and a space or a hyphen")
+
+@test
+fn test_a_reply_that_arrives_in_pieces_is_assembled_before_it_is_read() [io]
+    // A socket hands over whatever arrived, which is not a reply.
+    // `feed` keeps the bytes that are not a reply yet and prepends them
+    // to the next read.
+    test.case("a first piece that completes nothing")
+    match smtpwire.feed(smtpwire.reader(), str_to_bytes("250-smtp.example.com\r\n250-PIP"))
+        Err(_)    => test.fail("the codec refused a valid prefix")
+        Ok(first) =>
+            test.assert(first.reply == None)
+            test.assert_eq(smtpwire.pending_len(first.reader), 29)
+
+            test.case("and the piece that completes it")
+            match smtpwire.feed(first.reader, str_to_bytes("ELINING\r\n250 SIZE 10\r\n"))
+                Err(_)     => test.fail("the codec refused the rest")
+                Ok(second) =>
+                    match second.reply
+                        None    => test.fail("the completed reply was not read")
+                        Some(r) =>
+                            test.assert_eq(r.code, 250)
+                            test.assert_eq(list.len(r.lines), 3)
+                            test.assert_eq(smtpwire.capabilities_of(r).max_size, 10)
+                            test.assert_eq_str(list.get(smtpwire.capabilities_of(r).auth_mechanisms, 0, ""), "")
+
+@test
+fn test_a_capability_list_is_read_extension_by_extension() [io]
+    match smtpwire.parse_reply(str_to_bytes("250-SIZE\r\n250-SMTPUTF8\r\n250-PIPELINING\r\n250 AUTH PLAIN LOGIN\r\n"))
+        Err(_) => test.fail("the capability list was refused")
+        Ok(r)  =>
+            let caps = smtpwire.capabilities_of(r)
+
+            test.case("SIZE with no number announces no limit, which is zero")
+            test.assert_eq(caps.max_size, 0)
+
+            test.case("and a SIZE whose argument is not a number is not a number either")
+            // The greeting is the first line of a reply, so the SIZE has
+            // to sit below one for the extension walk to reach it.
+            match smtpwire.parse_reply(str_to_bytes("250-mail.example.com\r\n250-SIZE twenty\r\n250 OK\r\n"))
+                Err(_)    => test.fail("the capability list was refused")
+                Ok(sized) => test.assert_eq(smtpwire.capabilities_of(sized).max_size, 0)
+            test.case("SMTPUTF8 and PIPELINING are flags")
+            test.assert(caps.smtputf8)
+            test.assert(caps.pipelining)
+
+            test.case("and AUTH is a list, in the server's order")
+            test.assert_eq(list.len(caps.auth_mechanisms), 2)
+            test.assert_eq_str(list.get(caps.auth_mechanisms, 0, ""), "PLAIN")
+            test.assert_eq_str(list.get(caps.auth_mechanisms, 1, ""), "LOGIN")
+
+    test.case("a reply with no text at all is still a reply")
+    match smtpwire.parse_reply(str_to_bytes("250 \r\n"))
+        Err(_)   => test.fail("a reply with an empty line was refused")
+        Ok(bare) =>
+            test.assert_eq(bare.code, 250)
+            test.assert_eq_str(bare.enhanced, "")
+
+@test
+fn test_a_body_is_stuffed_completed_and_unstuffed_by_the_same_rules() [io]
+    test.case("an empty message is the terminator and nothing else")
+    match smtpwire.data_body([])
+        Err(_)  => test.fail("the codec refused an empty message")
+        Ok(raw) => test.assert_eq_str(as_text(raw), ".\r\n")
+
+    test.case("a one-byte message still gets a line ending before the dot")
+    match smtpwire.data_body(str_to_bytes("a"))
+        Err(_)  => test.fail("the codec refused a one-byte message")
+        Ok(raw) =>
+            test.assert_eq_str(as_text(raw), "a\r\n.\r\n")
+            test.assert_eq(smtpwire.transmitted_size(str_to_bytes("a")), 6)
+
+    test.case("a line no SMTP server may carry is refused")
+    var long = ""
+    for i in 0..1200
+        long = long + "a"
+    match smtpwire.data_body(str_to_bytes(long))
+        Ok(_)  => test.fail("a 1200-byte line was sent")
+        Err(_) => test.assert(true)
+
+    test.case("and the same rule reads back what it wrote")
+    match smtpwire.undo_dot_stuffing(str_to_bytes("a\r\n.\r\n"))
+        Err(_)  => test.fail("a terminated body was refused")
+        Ok(raw) => test.assert_eq_str(as_text(raw), "a\r\n")
+
+    test.case("a buffer too short to be terminated is returned unchanged")
+    match smtpwire.undo_dot_stuffing(str_to_bytes("ab"))
+        Ok(raw) => test.assert_eq_str(as_text(raw), "ab")
+        Err(_)  => test.fail("a short buffer was refused")
+
+    test.case("one that does not end a line cannot be terminated")
+    match smtpwire.undo_dot_stuffing(str_to_bytes("abc"))
+        Ok(raw) => test.assert_eq_str(as_text(raw), "abc")
+        Err(_)  => test.fail("an unterminated buffer was refused")
+
+    test.case("nor can one whose third-from-last byte is not the dot")
+    match smtpwire.undo_dot_stuffing(str_to_bytes("ab\r\n"))
+        Ok(raw) => test.assert_eq_str(as_text(raw), "ab\r\n")
+        Err(_)  => test.fail("a body with no dot was refused")
+
+    test.case("nor one whose dot is not on a line of its own")
+    match smtpwire.undo_dot_stuffing(str_to_bytes("x.\r\n"))
+        Ok(raw) => test.assert_eq_str(as_text(raw), "x.\r\n")
+        Err(_)  => test.fail("a dot inside a line was taken for a terminator")
+
+    test.case("and a line too long to have been sent is refused here too")
+    match smtpwire.undo_dot_stuffing(list.concat(str_to_bytes(long), str_to_bytes("\r\n")))
+        Ok(_)  => test.fail("a 1200-byte line was read back")
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_greeting_that_never_becomes_a_reply_is_refused_rather_than_waited_for() [io]
+    // A server that dribbles a line with no CRLF in it at all.  Every
+    // read ends in the reader's own limit rather than in a buffer that
+    // grows until the process dies, which is what makes the `None` arm
+    // of the reader's loop a bounded path and not a spin.  The buffer
+    // grows by the 13 bytes of the script each time, so the refusal
+    // lands on the first multiple of 13 past the 1000-byte limit.
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpScript { incoming: bytes.from_str("250-no-ending"),
+                                              encrypted: false },
+                                              0)
+        Ok(_)  => test.fail("a greeting with no line ending was accepted")
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the wire codec refused what arrived: at 0: a line of 1001 bytes is longer than SMTP's 1000")
+            test.assert(not smtpsend.is_temporary(e))
+
+@test
+fn test_a_server_that_sends_nothing_a_reply_could_be_made_of_is_refused() [io]
+    // One long line and no ending: the refusal is the reader's own
+    // limit, reported through `feed` rather than through the loop.
+    let wide = filler(1200)
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpScript { incoming: bytes.from_str(wide),
+                                              encrypted: false },
+                                              0)
+        Ok(_)  => test.fail("a 1200-byte non-reply was accepted as a greeting")
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the wire codec refused what arrived: at 0: a line of 1200 bytes is longer than SMTP's 1000")
+            test.assert(not smtpsend.is_temporary(e))
+
+    test.case("a line that is not a reply at all is refused by the byte")
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpScript { incoming: bytes.from_str("junk\r\n"),
+                                              encrypted: false },
+                                              0)
+        Ok(_)  => test.fail("a greeting of junk was accepted")
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the wire codec refused what arrived: at 0: a reply line is three digits and a space or a hyphen")
+            test.assert(not smtpsend.is_temporary(e))
+
+    test.case("and so is a code outside the range a reply may carry")
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpScript { incoming: bytes.from_str("999 no\r\n"),
+                                              encrypted: false },
+                                              0)
+        Ok(_)  => test.fail("a 999 greeting was accepted")
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the wire codec refused what arrived: 999 is not a reply code — they run from 200 to 599")
+            test.assert(not smtpsend.is_temporary(e))
+
+@test
+fn test_a_peer_that_never_answers_is_a_deadline_and_a_cut_cable_is_not() [io]
+    // The two failures a still socket produces, which a caller that
+    // retries has to tell apart: a deadline is this client giving up
+    // and a broken pipe is the connection gone.  Both are temporary,
+    // and `is_timeout` is the one place the difference is decided.
+    test.case("a deadline names the step and the budget it was given")
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpMute { times_out: true }, 0)
+        Ok(_)  => test.fail("a greeting that never came was accepted")
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the greeting did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+
+    test.case("and a cut connection is the connection, not the clock")
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpMute { times_out: false }, 0)
+        Ok(_)  => test.fail("a broken connection was read as a greeting")
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+            test.assert(smtpsend.is_temporary(e))
+
+    test.case("a peer that closes without a word is a broken pipe too")
+    match smtpsend.read_greeting(smtpsend.session(open_options()),
+                                 SmtpScript { incoming: bytes.from_str(""),
+                                              encrypted: false },
+                                              0)
+        Ok(_)  => test.fail("a closed connection was read as a greeting")
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+            test.assert(smtpsend.is_temporary(e))
+
+// ── the mechanisms, one exchange each ─────────────────────────────────
+
+@test
+fn test_a_mechanism_is_read_back_from_the_name_a_server_used() [io]
+    // The server's spelling, not this package's: the comparison is made
+    // on the upper-cased key.
+    match smtpauth.mechanism_of("plain")
+        Some(m) => test.assert(m == SmtpAuthPlain)
+        None    => test.fail("PLAIN was not recognised")
+    match smtpauth.mechanism_of("LOGIN")
+        Some(m) => test.assert(m == SmtpAuthLogin)
+        None    => test.fail("LOGIN was not recognised")
+    match smtpauth.mechanism_of("cram-md5")
+        Some(m) => test.assert(m == SmtpAuthCramMd5)
+        None    => test.fail("CRAM-MD5 was not recognised")
+    match smtpauth.mechanism_of("XOAUTH2")
+        Some(_) => test.fail("a mechanism this client does not speak was recognised")
+        None    => test.assert(true)
+
+@test
+fn test_a_plain_exchange_has_one_answer() [io]
+    // PLAIN carries the password in its first line, so a server that
+    // prompts for it a second time is being answered by a client that
+    // has nothing to say.
+    let a = smtpauth.begin(SmtpAuthPlain, "tim", [])
+    test.assert(smtpauth.initial_response(a) != None)
+
+    match smtpauth.answer(a, "")
+        Err(_)   => test.fail("PLAIN refused its one prompt")
+        Ok(turn) =>
+            match turn.step
+                SmtpAuthSend(line) => test.assert(str.len(line) > 0)
+                _                  => test.fail("PLAIN had nothing to send")
+
+            test.case("and a second prompt is one too many")
+            match smtpauth.answer(turn.state, "")
+                Err(SmtpUnexpectedPrompt(step)) => test.assert_eq(step, 1)
+                _                               => test.fail("PLAIN answered twice")
+
+@test
+fn test_a_login_exchange_answers_two_prompts_and_no_more() [io]
+    // The username first and the password second, and the state that
+    // remembers which prompt is next is the value the caller carries —
+    // a counter kept by the session gets the pair backwards on a server
+    // that prompts in the other order.
+    let a = smtpauth.begin(SmtpAuthLogin, "tim", str_to_bytes("secret"))
+
+    test.case("nothing is sent before the server asks")
+    match smtpauth.initial_response(a)
+        None    => test.assert(true)
+        Some(_) => test.fail("LOGIN answered a prompt that had not arrived")
+
+    match smtpauth.answer(a, "")
+        Err(_)    => test.fail("LOGIN refused the username prompt")
+        Ok(first) =>
+            match first.step
+                SmtpAuthSend(user_line) => test.assert(str.len(user_line) > 0)
+                _                       => test.fail("LOGIN had no username")
+
+            match smtpauth.answer(first.state, "")
+                Err(_)     => test.fail("LOGIN refused the password prompt")
+                Ok(second) =>
+                    match second.step
+                        SmtpAuthSend(secret_line) => test.assert(str.len(secret_line) > 0)
+                        _                         => test.fail("LOGIN had no password")
+
+                    test.case("a third prompt has no answer left")
+                    match smtpauth.answer(second.state, "")
+                        Err(SmtpUnexpectedPrompt(step)) => test.assert_eq(step, 2)
+                        _                               => test.fail("LOGIN answered three prompts")
+
+@test
+fn test_a_cram_exchange_hashes_the_challenge_it_decodes() [io]
+    // The challenge arrives base64 and is DECODED before it is hashed:
+    // hashing the text as it arrived is the implementation that looks
+    // right and is refused by every server.
+    let a = smtpauth.begin(SmtpAuthCramMd5, "tim", str_to_bytes("tanstaaftanstaaf"))
+    let challenge = "PDE4OTYuNjk3MTcwOTUyQHBvc3RvZmZpY2U+"
+    match smtpauth.answer(a, challenge)
+        Err(_)   => test.fail("CRAM-MD5 refused a base64 challenge")
+        Ok(turn) =>
+            match turn.step
+                SmtpAuthSend(line) => test.assert(str.len(line) > 0)
+                _                  => test.fail("CRAM-MD5 had nothing to send")
+
+            test.case("and one prompt is all it has")
+            match smtpauth.answer(turn.state, challenge)
+                Err(SmtpUnexpectedPrompt(step)) => test.assert_eq(step, 1)
+                _                               => test.fail("CRAM-MD5 answered twice")
+
+@test
+fn test_a_credential_with_a_nul_in_it_is_refused() [io]
+    // A NUL is the field separator inside PLAIN's payload: a username
+    // carrying one is a caller trying to write the authorization
+    // identity, or a password, that it did not mean to.
+    let nul = str.from_byte(0)
+    let a = smtpauth.begin(SmtpAuthPlain, "tim" + nul + "admin", [])
+
+    match smtpauth.answer(a, "")
+        Ok(_)  => test.fail("a username with a NUL was used")
+        Err(e) =>
+            test.assert_eq_str(e.message(), "a NUL in the username is a field separator")
+
+@test
+fn test_a_challenge_that_is_not_base64_says_so() [io]
+    match smtpauth.cram_md5_response("tim", [], "this is not base64!")
+        Ok(_)  => test.fail("a non-base64 challenge was hashed")
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the challenge is not base64: this is not base64!")
+
+@test
+fn test_a_server_that_offered_nothing_gets_the_words_that_say_why() [io]
+    test.case("over an encrypted connection it is the server's list")
+    let secure: SmtpAuthError = SmtpNoUsableMechanism(["LOGIN", "XOAUTH2"], true)
+    test.assert_eq_str(secure.message(),
+        "the server offered no mechanism this client speaks: LOGIN XOAUTH2")
+
+    test.case("and over a clear one it is the wire that is the reason")
+    let clear: SmtpAuthError = SmtpNoUsableMechanism(["PLAIN", "LOGIN"], false)
+    test.assert_eq_str(clear.message(),
+        "the server offered nothing safe without TLS: PLAIN LOGIN")
+
+// ── the message builder, field by field ───────────────────────────────
+
+@test
+fn test_a_date_is_written_in_the_one_spelling_every_reader_parses() [io]
+    // `Date:` is the header a client may not leave out and the one
+    // every other client reads back.  RFC 5322 § 3.3 spells it with a
+    // day name, an abbreviated month and a zone with no colon in it,
+    // which is neither the RFC 3339 spelling nor what a clock prints.
+    test.case("the whole line, for one date")
+    test.assert_eq_str(smtpmsg.date_header(a_date(), 0),
+                       "Fri, 11 Sep 2026 00:00:00 +0000")
+
+    test.case("every month under the name it is known by")
+    for m in 1..13
+        match civil.date(2026, m, 15)
+            Err(_) => test.fail("a month this test could not build")
+            Ok(d)  =>
+                let line = smtpmsg.date_header(civil.datetime(d, civil.midnight()), 0)
+                test.assert(str.contains(line, " " + list.get(month_names(), m - 1, "?") + " "))
+
+    test.case("and every weekday, which is the day name in front of it")
+    for n in 0..7
+        match civil.date(2026, 9, 7 + n)
+            Err(_) => test.fail("a day this test could not build")
+            Ok(d)  =>
+                let line = smtpmsg.date_header(civil.datetime(d, civil.midnight()), 0)
+                test.assert(str.starts_with(line, list.get(weekday_names(), n, "?")))
+
+    test.case("an offset east of Greenwich keeps the sign it was given")
+    test.assert(str.ends_with(smtpmsg.date_header(a_date(), 630), " +1030"))
+
+    test.case("and one west of it carries a minus, in hours and minutes")
+    test.assert(str.ends_with(smtpmsg.date_header(a_date(), -330), " -0530"))
+
+    test.case("an offset under ten hours pads its hour")
+    test.assert(str.ends_with(smtpmsg.date_header(a_date(), 330), " +0530"))
+
+@test
+fn test_a_value_that_leaves_ascii_travels_as_encoded_words() [io]
+    test.case("ASCII that fits on a line is written as it is")
+    test.assert(not smtpmsg.needs_encoding("plain ascii"))
+    test.assert_eq_str(smtpmsg.encoded_word("plain"), "=?utf-8?B?cGxhaW4=?=")
+
+    test.case("a byte above 127 is not ASCII and needs the encoding")
+    test.assert(smtpmsg.needs_encoding("café"))
+
+    test.case("and so does a value longer than a header line should be")
+    test.assert(smtpmsg.needs_encoding(filler(80)))
+    test.assert(not smtpmsg.needs_encoding(filler(70)))
+
+    test.case("a header the caller added is encoded where it is written")
+    match smtpmsg.render(smtpmsg.with_header(a_message(), "X-Note", "café"))
+        Err(e)  => test.fail("a message with a non-ASCII header was refused: " + e.message())
+        Ok(raw) =>
+            test.assert(str.contains(as_text(raw),
+                                     "X-Note: " + smtpmsg.encoded_word("café")))
+
+    test.case("but a value with a CRLF in it is left alone, so the fault says so")
+    match smtpmsg.render(smtpmsg.with_header(a_message(), "X-Note",
+                                             "a\r\nBcc: evil@example.com"))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a CR or an LF in the X-Note header would begin another header")
+        Ok(_)  => test.fail("a header injection was rendered")
+
+@test
+fn test_an_encoded_word_never_cuts_a_character_in_half() [io]
+    // RFC 2047 § 5: every encoded word holds a whole number of
+    // characters.  A 45-byte chunk that lands inside a three-byte
+    // character is not a word — it is bytes some readers show as
+    // replacement characters and others refuse, and the word after it
+    // begins with a continuation byte that decodes to nothing.
+    let value = filler(43) + "€" + filler(10)
+    let words = str.split(smtpmsg.encoded_word(value), " ")
+
+    test.case("the character the cut would have landed in is moved to the next word")
+    test.assert_eq(list.len(words), 2)
+    test.assert_eq_str(decoded_word(list.get(words, 0, "")), filler(43))
+    test.assert_eq_str(decoded_word(list.get(words, 1, "")), "€" + filler(10))
+
+    test.case("so the words carry the value between them, byte for byte")
+    test.assert_eq_str(decoded_word(list.get(words, 0, "")) + decoded_word(list.get(words, 1, "")),
+                       value)
+
+    test.case("a value that is not UTF-8 at all still terminates")
+    // Forty-six continuation bytes begin no character, so there is no
+    // boundary to walk back to: the walk takes the byte instead of
+    // looping forever, and the value is not lost.
+    let bad = str.repeat(str.from_byte(128), 46)
+    let cut = str.split(smtpmsg.encoded_word(bad), " ")
+    test.assert_eq(list.len(cut), 2)
+    test.assert_eq(str.len(decoded_word(list.get(cut, 0, ""))), 45)
+    test.assert_eq(str.len(decoded_word(list.get(cut, 1, ""))), 1)
+
+@test
+fn test_a_part_whose_bytes_are_not_seven_bit_text_is_base64() [io]
+    test.case("a line wider than a part may carry is encoded")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpPart("text/plain; charset=utf-8",
+                                               str_to_bytes(filler(120)))))
+        Err(e)  => test.fail("a wide line was refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "Content-Transfer-Encoding: base64"))
+            let wanted = base64.encode(bytes.from_byte_list(str_to_bytes(filler(120))),
+                                      B64Standard, B64Padded)
+            test.case("and the bytes are in there, wrapped inside a line limit")
+            test.assert(str.contains(text, str.slice(wanted, 0, 76)))
+            test.case("so the body DATA is handed is one it accepts")
+            match smtpwire.data_body(raw)
+                Err(e)      => test.fail("the renderer produced a body DATA refuses: " + e.message())
+                Ok(stuffed) => test.assert(list.len(stuffed) > list.len(raw))
+
+    test.case("a NUL cannot travel as text either")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpPart("text/plain; charset=utf-8",
+                                               str_to_bytes("a" + str.from_byte(0) + "b"))))
+        Ok(raw) => test.assert(str.contains(as_text(raw), "Content-Transfer-Encoding: base64"))
+        Err(e)  => test.fail("a part with a NUL was refused: " + e.message())
+
+    test.case("nor a lone CR, which is not a line ending")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpPart("text/plain; charset=utf-8",
+                                               str_to_bytes("a\rb"))))
+        Ok(raw) => test.assert(str.contains(as_text(raw), "Content-Transfer-Encoding: base64"))
+        Err(e)  => test.fail("a part with a lone CR was refused: " + e.message())
+
+    test.case("a CRLF is a line ending and stays seven-bit, which is the default")
+    // And `7bit` is not written: a reader assumes it, and a
+    // Content-Transfer-Encoding line on a body that needs none is a
+    // line no human wrote.
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpPart("text/plain; charset=utf-8",
+                                               str_to_bytes("a\r\nb"))))
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(not str.contains(text, "Content-Transfer-Encoding"))
+            test.assert(str.contains(text, "a\r\nb"))
+        Err(e)  => test.fail("a part with a CRLF was refused: " + e.message())
+
+@test
+fn test_a_field_name_is_checked_before_the_value_is_written() [io]
+    test.case("an empty name is not a name")
+    match smtpmsg.header_fault("", "x")
+        Some(e) => test.assert_eq_str(e.message(), "`` is not a header field name")
+        None    => test.fail("an empty field name was accepted")
+
+    test.case("nor is one with a byte no field name may hold")
+    match smtpmsg.header_fault("X\tY", "v")
+        Some(e) => test.assert_eq_str(e.message(), "`X\tY` is not a header field name")
+        None    => test.fail("a field name with a tab was accepted")
+
+    test.case("and a colon in the name would end the field early")
+    match smtpmsg.header_fault("X: Y", "v")
+        Some(e) => test.assert_eq_str(e.message(), "`X: Y` is not a header field name")
+        None    => test.fail("a field name with a colon was accepted")
+
+    test.case("a name and a value that are both fine have no fault")
+    match smtpmsg.header_fault("X-Note", "hello")
+        None    => test.assert(true)
+        Some(e) => test.fail("a good header was refused: " + e.message())
+
+    test.case("and a message carrying a bad name is refused before a byte is written")
+    match smtpmsg.render(smtpmsg.with_header(a_message(), "Bad Name", "v"))
+        Err(e) => test.assert_eq_str(e.message(), "`Bad Name` is not a header field name")
+        Ok(_)  => test.fail("a message with a bad header name was rendered")
+
+@test
+fn test_an_address_is_checked_before_the_message_is_written() [io]
+    test.case("an address with no @ is not an address")
+    match smtpmsg.render(addressed("sender@example.com", ["nope"], ["nope"], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`nope` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message with no @ was rendered")
+
+    test.case("and neither is one with a control character in it")
+    let tabbed = "a@b" + str.from_byte(9)
+    match smtpmsg.render(addressed("sender@example.com", [tabbed], [tabbed], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`" + tabbed + "` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message with a control character in an address was rendered")
+
+    test.case("the sender's own address is the first one checked")
+    match smtpmsg.render(addressed("nope", ["nope"], [], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`nope` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message from an address with no @ was rendered")
+
+    test.case("then the To list")
+    match smtpmsg.render(addressed("sender@example.com", ["first@example.com"],
+                                   ["nope"], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`nope` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message to an address with no @ was rendered")
+
+    test.case("then the Cc list")
+    match smtpmsg.render(addressed("sender@example.com", ["first@example.com"],
+                                   ["first@example.com"], ["nope"], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`nope` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message copying an address with no @ was rendered")
+
+    test.case("then the address a reply is asked to go to")
+    match smtpmsg.render(addressed("sender@example.com", ["first@example.com"],
+                                   ["first@example.com"], [], Some("nope")))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "`nope` has no `@` or has a control character in it")
+        Ok(_)  => test.fail("a message asking for a reply to no address was rendered")
+
+    test.case("and one that is set is written as the header that carries it")
+    match smtpmsg.render(addressed("sender@example.com", ["first@example.com"],
+                                   ["first@example.com"], [],
+                                   Some("replies@example.com")))
+        Err(e)  => test.fail("a message with a reply address was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw),
+                                            "Reply-To: replies@example.com"))
+
+@test
+fn test_a_long_header_is_folded_where_a_line_may_break_and_a_token_cannot() [io]
+    test.case("a value of many words gets a line ending and the space after it")
+    let folded = smtpmsg.fold("X-Note", str.repeat("aaaaa ", 20))
+    test.assert(str.contains(folded, "\r\n "))
+
+    test.case("and no folded line is longer than the soft limit")
+    for line in str.split(folded, "\r\n")
+        test.assert(str.len(line) <= 78)
+
+    test.case("a single token longer than a line may hold has nowhere to fold")
+    // A fold replaces a space, and this value has none: 1100 bytes of
+    // address plus the `To:` in front of it is one token no break can
+    // shorten.
+    let long_address = filler(1100) + "@example.com"
+    match smtpmsg.render(addressed("sender@example.com", ["first@example.com"],
+                                   [long_address], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a 1116-byte token in the To header has nowhere to fold")
+        Ok(_)  => test.fail("a header that cannot be folded was written")
+
+@test
+fn test_a_thread_travels_as_two_headers_or_not_at_all() [io]
+    test.case("both headers, because one without the other threads in some readers")
+    match smtpmsg.render(smtpmsg.in_thread(a_message(), "parent@example.com",
+                                           ["root@example.com", "parent@example.com"]))
+        Err(e)  => test.fail("a threaded message was refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "In-Reply-To: <parent@example.com>"))
+            test.assert(str.contains(text,
+                "References: <root@example.com> <parent@example.com>"))
+
+    test.case("and a message that is not a reply carries neither")
+    match smtpmsg.render(a_message())
+        Err(e)  => test.fail("a plain message was refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(not str.contains(text, "In-Reply-To:"))
+            test.assert(not str.contains(text, "References:"))
+
+@test
+fn test_a_boundary_is_built_from_the_message_id_by_the_bytes_rfc_2046_allows() [io]
+    test.case("the token becomes the boundary")
+    match smtpmsg.render(body_message("Tok-1@example.com",
+                                      SmtpMixed([SmtpPart("text/plain; charset=utf-8",
+                                                          str_to_bytes("hi"))])))
+        Err(e)  => test.fail("a multipart message was refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "Content-Type: multipart/mixed"))
+            test.assert(str.contains(text, "boundary=\"=_Tok-1-example.com_=\""))
+            test.case("and the message's own headers carry no transfer encoding for a group")
+            // RFC 2045 § 6 forbids encoding a multipart.  The parts
+            // inside say what they are; the message in front of them
+            // does not get to say it for them.
+            match str.index(text, "\r\n\r\n")
+                None     => test.fail("a rendered message has no header block")
+                Some(at) => test.assert(not str.contains(str.slice(text, 0, at),
+                                                         "Content-Transfer-Encoding"))
+
+    test.case("a token longer than a boundary may carry is cut to the length that fits")
+    match smtpmsg.render(body_message(filler(100),
+                                      SmtpMixed([SmtpPart("text/plain; charset=utf-8",
+                                                          str_to_bytes("hi"))])))
+        Err(e)  => test.fail("a message with a long id was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw),
+                                            "boundary=\"=_" + filler(60) + "_=\""))
+
+    test.case("a filename with a byte a quoted string cannot hold is written with a dash")
+    let quoted = "we" + str.from_byte(34) + "ird" + str.from_byte(92) + "name.txt"
+    match smtpmsg.render(smtpmsg.with_attachment(a_message(), quoted, "", str_to_bytes("x")))
+        Err(e)  => test.fail("an attachment with a quote in its name was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw), "filename=\"we_ird_name.txt\""))
+
+    test.case("a file type nothing knows is an octet stream")
+    match smtpmsg.render(smtpmsg.with_attachment(a_message(), "report.zzz", "",
+                                                 str_to_bytes("x")))
+        Err(e)  => test.fail("an attachment of an unknown type was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw), "application/octet-stream"))
+
+    test.case("and a type the caller gave wins over the one the name implies")
+    match smtpmsg.render(smtpmsg.with_attachment(a_message(), "a.txt", "text/x-mon",
+                                                 str_to_bytes("x")))
+        Err(e)  => test.fail("an attachment with a given type was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw),
+                                            "Content-Type: text/x-mon; name=\"a.txt\""))
+
+    test.case("a second file joins the first in the same mixed group")
+    match smtpmsg.render(smtpmsg.with_attachment(
+                             smtpmsg.with_attachment(a_message(), "a.txt", "",
+                                                     str_to_bytes("one")),
+                             "b.txt", "", str_to_bytes("two")))
+        Err(e)  => test.fail("two attachments were refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "filename=\"a.txt\""))
+            test.assert(str.contains(text, "filename=\"b.txt\""))
+
+    test.case("and a second image joins the first in the related group")
+    match smtpmsg.render(smtpmsg.with_inline(
+                             smtpmsg.with_inline(a_message(), "a.png", "a@example.com",
+                                                 str_to_bytes("one")),
+                             "b.png", "b@example.com", str_to_bytes("two")))
+        Err(e)  => test.fail("two inline images were refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "multipart/related"))
+            test.assert(str.contains(text, "Content-ID: <a@example.com>"))
+            test.assert(str.contains(text, "Content-ID: <b@example.com>"))
+
+    test.case("a related group that names a root says so where the reader looks")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpRelated("root@example.com",
+                                                  [SmtpPart("text/html; charset=utf-8",
+                                                            str_to_bytes("<img>"))])))
+        Err(e)  => test.fail("a related group with a root was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw),
+                                            "start=\"<root@example.com>\""))
+
+    test.case("and a nested group gets a boundary of its own, so no two levels share one")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpMixed([SmtpRelated("",
+                                          [SmtpPart("text/html; charset=utf-8",
+                                                    str_to_bytes("<img>"))])])))
+        Err(e)  => test.fail("a nested multipart was refused: " + e.message())
+        Ok(raw) =>
+            let text = as_text(raw)
+            test.assert(str.contains(text, "boundary=\"=_id-1-example.com_=\""))
+            test.assert(str.contains(text, "boundary=\"=_id-1-example.com-1_=\""))
+
+@test
+fn test_a_part_may_not_contain_the_boundary_that_would_end_it() [io]
+    // The boundary is the one string a part cannot hold: a reader that
+    // meets it mid-part stops there, and everything after it is read as
+    // headers the sender chose.
+    let mark = SmtpPart("text/plain; charset=utf-8", str_to_bytes("=_tok_="))
+
+    test.case("a part holding the boundary of its own group is refused")
+    match smtpmsg.render(body_message("tok", SmtpMixed([mark])))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the boundary built from `tok` occurs inside a part and would end it early")
+        Ok(_)  => test.fail("a part holding its own boundary was rendered")
+
+    test.case("and one holding it two levels down is refused too")
+    match smtpmsg.render(body_message("tok", SmtpMixed([SmtpMixed([mark])])))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the boundary built from `tok` occurs inside a part and would end it early")
+        Ok(_)  => test.fail("a nested part holding the outer boundary was rendered")
+
+    test.case("a part holding the boundary of the level below it is refused there")
+    match smtpmsg.render(body_message("tok",
+             SmtpMixed([SmtpRelated("",
+                 [SmtpPart("text/plain; charset=utf-8", str_to_bytes("=_tok-1_="))])])))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the boundary built from `tok` occurs inside a part and would end it early")
+        Ok(_)  => test.fail("an inner part holding its own boundary was rendered")
+
+    test.case("and a boundary no part holds is not a collision")
+    match smtpmsg.render(body_message("other-id", SmtpMixed([mark])))
+        Err(e)  => test.fail("a boundary no part holds was refused: " + e.message())
+        Ok(raw) => test.assert(str.contains(as_text(raw), "boundary=\"=_other-id_=\""))
+
+@test
+fn test_a_media_type_this_package_cannot_parse_is_refused_where_it_sits() [io]
+    test.case("a top-level type that is not a media type")
+    match smtpmsg.render(body_message("id-1@example.com",
+                                      SmtpPart("not a media type", str_to_bytes("x"))))
+        Err(e) => test.assert(str.starts_with(e.message(), "the content type was refused: "))
+        Ok(_)  => test.fail("a message with an unparsable type was rendered")
+
+    test.case("and a type two levels down is checked where it sits")
+    match smtpmsg.render(body_message("id-1@example.com",
+             SmtpMixed([SmtpRelated("",
+                 [SmtpPart("nope", str_to_bytes("x"))])])))
+        Err(e) => test.assert(str.starts_with(e.message(), "the content type was refused: "))
+        Ok(_)  => test.fail("a nested unparsable type was rendered")
+
+@test
+fn test_a_message_with_nowhere_to_go_is_refused_before_anything_is_written() [io]
+    match smtpmsg.render(addressed("sender@example.com", [],
+                                   ["first@example.com"], [], None))
+        Err(e) => test.assert_eq_str(e.message(),
+                    "no recipients: the server would accept the message and deliver it to nobody")
+        Ok(_)  => test.fail("a message with no recipient was rendered")
+
+// ── the session, one step at a time ───────────────────────────────────
+//
+// A step's first act is a state check and its second is a write, so a
+// session built where a test needs it is what reaches the two halves
+// every conversation hides: the states no honest conversation arrives
+// at, and the write that fails.  The conversations themselves — the
+// greeting, the capability list, the envelope, the body — are driven
+// end to end by the three suites beside this one; here the transport
+// is a tape and the session is a value.
+
+// A session state as the words a person reads, so that a test compares
+// one as text rather than matching eight ways.
+fn state_text(state: SmtpSessionState) -> Str
+    match state
+        SmtpAwaitingGreeting => "awaiting the greeting"
+        SmtpGreeted          => "greeted"
+        SmtpReady            => "ready"
+        SmtpSecured          => "secured"
+        SmtpAuthenticated    => "authenticated"
+        SmtpInTransaction    => "in a transaction"
+        SmtpSendingData      => "sending the body"
+        SmtpClosed           => "closed"
+
+@test
+fn test_every_state_has_the_words_a_refusal_names_it_with() [io]
+    // `send_data` may be sent from one state only, so every other state
+    // is refused here — and the words of that refusal are the whole of
+    // `state_name`, read once through the interface a caller sees.
+    let script = SmtpScript { incoming: bytes.from_str("354 go ahead\r\n"),
+                              encrypted: false }
+    let m = a_message()
+
+    test.case("a session that has not read its greeting")
+    match smtpsend.send_data(at(SmtpAwaitingGreeting), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is awaiting the greeting cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent before a greeting")
+
+    test.case("one that has read a greeting and no capability list")
+    match smtpsend.send_data(at(SmtpGreeted), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is greeted cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent before EHLO")
+
+    test.case("one that is ready and has no transaction open")
+    match smtpsend.send_data(at(SmtpReady), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is ready cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent before MAIL FROM")
+
+    test.case("one that is encrypted and still has no transaction open")
+    match smtpsend.send_data(at(SmtpSecured), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is secured cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent before MAIL FROM")
+
+    test.case("one that has authenticated and still has no transaction open")
+    match smtpsend.send_data(at(SmtpAuthenticated), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is authenticated cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent before MAIL FROM")
+
+    test.case("one that is in the middle of the body it is already sending")
+    match smtpsend.send_data(at(SmtpSendingData), script, m, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is sending the body cannot send DATA")
+        Ok(_)  => test.fail("DATA was sent while a body was going out")
+
+    test.case("and one that has said goodbye")
+    match smtpsend.send_data(at(SmtpClosed), script, m, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "a session that is closed cannot send DATA")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("DATA was sent to a closed session")
+
+@test
+fn test_a_step_refuses_the_states_it_cannot_be_sent_from() [io]
+    let script = SmtpScript { incoming: bytes.from_str("220 ready\r\n"),
+                              encrypted: false }
+    let secret = str_to_bytes("s3cret")
+
+    test.case("EHLO needs a greeting first")
+    match smtpsend.ehlo(at(SmtpAwaitingGreeting), script, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is awaiting the greeting cannot send EHLO")
+        Ok(_)  => test.fail("EHLO was sent before a greeting")
+
+    test.case("and a session that has said goodbye sends nothing")
+    match smtpsend.ehlo(at(SmtpClosed), script, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is closed cannot send EHLO")
+        Ok(_)  => test.fail("EHLO was sent to a closed session")
+
+    test.case("an envelope needs a capability list and no open transaction")
+    match smtpsend.send_envelope(at(SmtpGreeted), script, a_message(), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is greeted cannot send MAIL FROM")
+        Ok(_)  => test.fail("MAIL FROM was sent before EHLO")
+
+    test.case("AUTH needs the same two things")
+    match smtpsend.authenticate(at(SmtpGreeted), script, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is greeted cannot send AUTH")
+        Ok(_)  => test.fail("AUTH was sent before EHLO")
+
+    test.case("and AUTH is not attempted while a transaction is open")
+    match smtpsend.authenticate(at(SmtpInTransaction), script, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is in a transaction cannot send AUTH")
+        Ok(_)  => test.fail("AUTH was sent inside a transaction")
+
+    test.case("RSET needs a session that has been greeted")
+    match smtpsend.reset(at(SmtpGreeted), script, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is greeted cannot send RSET")
+        Ok(_)  => test.fail("RSET was sent before EHLO")
+
+    test.case("QUIT is the one command a closed session cannot send")
+    match smtpsend.quit(at(SmtpClosed), script, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "a session that is closed cannot send QUIT")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("QUIT was sent twice")
+
+@test
+fn test_a_greeting_is_read_where_a_greeting_is_still_due() [io]
+    test.case("a session that is already talking does not read one again")
+    match smtpsend.read_greeting(at(SmtpReady),
+                                 SmtpScript { incoming: bytes.from_str("220 ok\r\n"),
+                                              encrypted: false },
+                                              0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is ready cannot send the greeting")
+        Ok(_)  => test.fail("a ready session read a second greeting")
+
+    test.case("a greeting that arrives leaves the session needing EHLO")
+    match smtpsend.read_greeting(at(SmtpAwaitingGreeting),
+                                 SmtpScript { incoming: bytes.from_str("220 smtp.example.com ESMTP\r\n"),
+                                              encrypted: false },
+                                              0)
+        Err(e)  => test.fail("the greeting was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "greeted")
+            test.assert(not smtpsend.is_encrypted(got.session))
+            test.case("and one event, carrying the words the server greeted with")
+            test.assert_eq(list.len(got.events), 1)
+            match got.events[0]
+                SmtpGreetingRead(word) => test.assert_eq_str(word, "smtp.example.com ESMTP")
+                _                      => test.fail("the event was not the greeting")
+
+    test.case("a server that says nothing is a deadline with the option's number in it")
+    match smtpsend.read_greeting(at(SmtpAwaitingGreeting),
+                                 SmtpMute { times_out: true }, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the greeting did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a mute server greeted a session")
+
+    test.case("a peer that hangs up instead is a connection to remake")
+    match smtpsend.read_greeting(at(SmtpAwaitingGreeting),
+                                 SmtpMute { times_out: false }, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a broken connection greeted a session")
+
+    test.case("and a first line that is not a reply is the codec's refusal")
+    match smtpsend.read_greeting(at(SmtpAwaitingGreeting),
+                                 SmtpScript { incoming: bytes.from_str("hello?\r\n"),
+                                              encrypted: false },
+                                              0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the wire codec refused what arrived: at 0: a reply line is three digits and a space or a hyphen")
+        Ok(_)  => test.fail("a greeting that is not a reply was accepted")
+
+@test
+fn test_ehlo_may_be_sent_again_wherever_the_connection_is_still_open() [io]
+    let answer = SmtpScript { incoming: bytes.from_str("250 smtp.example.com\r\n"),
+                              encrypted: false }
+
+    test.case("from a session that is ready")
+    match smtpsend.ehlo(at(SmtpReady), answer, 0)
+        Err(e)  => test.fail("EHLO was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "ready")
+            test.assert_eq_str(smtpsend.capabilities_of(got.session).greeting,
+                               "smtp.example.com")
+
+    test.case("from an encrypted session, which stays encrypted")
+    match smtpsend.ehlo(at(SmtpSecured),
+                        SmtpScript { incoming: bytes.from_str("250 smtp.example.com\r\n"),
+                                     encrypted: true },
+                                     0)
+        Err(e)  => test.fail("EHLO was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "secured")
+            test.assert(smtpsend.is_encrypted(got.session))
+
+    test.case("and from one that has authenticated, which EHLO un-authenticates")
+    match smtpsend.ehlo(at(SmtpAuthenticated), answer, 0)
+        Err(e)  => test.fail("EHLO was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "ready")
+
+    test.case("a write that fails is the connection")
+    match smtpsend.ehlo(at(SmtpReady), SmtpUnwritable { why: "the wire is gone" }, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the wire is gone")
+        Ok(_)  => test.fail("EHLO was written to a dead socket")
+
+    test.case("a domain the codec will not frame is the caller's own doing")
+    match smtpsend.ehlo(with_options(SmtpReady, crlf_domain_options()), answer, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the wire codec refused what arrived: a CR or LF in the domain would make one command into two")
+        Ok(_)  => test.fail("a domain with a CRLF in it was sent")
+
+    test.case("a reply that never arrives is a deadline, not a break")
+    match smtpsend.ehlo(at(SmtpReady), SmtpMute { times_out: true }, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "EHLO did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("EHLO was answered by a mute transport")
+
+    test.case("and a server that cannot do EHLO says so in its own words")
+    match smtpsend.ehlo(at(SmtpReady),
+                        SmtpScript { incoming: bytes.from_str("502 Command not implemented\r\n"),
+                                     encrypted: false },
+                                     0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the server answered EHLO with 502: Command not implemented")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a refused EHLO was accepted")
+
+@test
+fn test_starttls_is_refused_where_a_transaction_or_a_body_is_in_the_way() [io]
+    let script = SmtpScript { incoming: bytes.from_str("220 go ahead\r\n"),
+                              encrypted: false }
+
+    test.case("a transaction is not the place to renegotiate the connection")
+    match smtpsend.starttls(at(SmtpInTransaction), script, "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is in a transaction cannot send STARTTLS")
+        Ok(_)  => test.fail("STARTTLS was sent inside a transaction")
+
+    test.case("nor is a body that is still going out")
+    match smtpsend.starttls(at(SmtpSendingData), script, "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is sending the body cannot send STARTTLS")
+        Ok(_)  => test.fail("STARTTLS was sent while a body was going out")
+
+    test.case("nor a connection that has already said goodbye")
+    match smtpsend.starttls(at(SmtpClosed), script, "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "a session that is closed cannot send STARTTLS")
+        Ok(_)  => test.fail("STARTTLS was sent to a closed session")
+
+    test.case("a write that fails is the connection, not the state")
+    match smtpsend.starttls(at(SmtpReady), SmtpUnwritable { why: "the socket is gone" },
+                            "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("STARTTLS was written to a dead socket")
+
+    test.case("and a reply that never arrives is a break, not a deadline")
+    match smtpsend.starttls(at(SmtpReady), SmtpMute { times_out: false },
+                            "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: broken pipe")
+        Ok(_)  => test.fail("STARTTLS was answered by a mute transport")
+
+    test.case("an accepted upgrade hands back a fresh session and the transport under it")
+    match smtpsend.starttls(with_caps(SmtpReady, caps_with(true, 0, ["PLAIN"])),
+                            script, "smtp.example.com", 0)
+        Err(e) => test.fail("STARTTLS was refused: " + e.message())
+        Ok(up) =>
+            test.case("the session is back to needing an EHLO over the new transport")
+            test.assert_eq_str(state_text(smtpsend.state_of(up.session)), "greeted")
+            test.assert(smtpsend.is_encrypted(up.session))
+            test.case("with everything the cleartext server said thrown away")
+            test.assert_eq(list.len(smtpsend.capabilities_of(up.session).auth_mechanisms), 0)
+            test.assert(not smtpsend.capabilities_of(up.session).starttls)
+
+    test.case("bytes that arrive with the 220 are the injection a client must refuse")
+    match smtpsend.starttls(prepared(SmtpReady, open_options(),
+                                     holding("220 Go ahead\r\n250 Injected\r\n"),
+                                     no_caps()),
+                            script, "smtp.example.com", 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "14 bytes arrived between the STARTTLS reply and the handshake, which is the injection a client must refuse")
+        Ok(_)  => test.fail("a command pipelined behind the 220 was carried into TLS")
+
+@test
+fn test_a_reply_the_reader_will_not_hold_ends_the_conversation() [io]
+    // A reader is built from the two ceilings in the options, and the
+    // ceiling is the only answer to a server — or something wearing
+    // one — that sends a line, or a reply, without an end.
+    test.case("a line wider than the reader was built for")
+    match smtpsend.read_greeting(with_reader(SmtpAwaitingGreeting,
+                                             smtpwire.reader_with(16, 64)),
+                                 SmtpScript { incoming: bytes.from_str("220 ok\r\n" + filler(40) + "\r\n"),
+                                              encrypted: false },
+                                              0)
+        Err(e)  => test.fail("the greeting was refused: " + e.message())
+        Ok(got) =>
+            match smtpsend.ehlo(got.session,
+                                SmtpScript { incoming: bytes.from_str(""),
+                                             encrypted: false },
+                                             0)
+                Err(e) => test.assert_eq_str(e.message(),
+                            "the wire codec refused what arrived: at 8: a line of 42 bytes is longer than SMTP's 1000")
+                Ok(_)  => test.fail("a 42-byte line was read by a 16-byte reader")
+
+    test.case("and a reply with more continuation lines than the reader may hold")
+    match smtpsend.read_greeting(with_reader(SmtpAwaitingGreeting,
+                                             smtpwire.reader_with(1000, 4)),
+                                 SmtpScript { incoming: bytes.from_str("220 ok\r\n" + str.repeat("250-MORE\r\n", 5)),
+                                              encrypted: false },
+                                              0)
+        Err(e)  => test.fail("the greeting was refused: " + e.message())
+        Ok(got) =>
+            match smtpsend.ehlo(got.session,
+                                SmtpScript { incoming: bytes.from_str(""),
+                                             encrypted: false },
+                                             0)
+                Err(e) => test.assert_eq_str(e.message(),
+                            "the wire codec refused what arrived: 5 lines is more than one reply may hold")
+                Ok(_)  => test.fail("a five-line reply was read by a four-line reader")
+
+@test
+fn test_a_pipelined_envelope_reads_one_answer_for_each_command_it_sent() [io]
+    // One `MAIL FROM` and one `RCPT TO` per recipient go out together,
+    // and the answers come back in the order the commands went — which
+    // is why the replies are held in the reader rather than answered
+    // by a transport that would repeat itself.
+    let quiet = SmtpScript { incoming: bytes.from_str(""), encrypted: false }
+    let two = addressed("sender@example.com",
+                        ["first@example.com", "second@example.com"],
+                        ["first@example.com", "second@example.com"], [], None)
+
+    test.case("two recipients, three commands, three answers")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(),
+                       holding("250 2.1.0 Ok\r\n250 2.1.5 Ok\r\n250 2.1.5 Ok\r\n"),
+                       caps_with(true, 0, [])),
+                       quiet, two, 0)
+        Err(e)  => test.fail("the envelope was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                               "in a transaction")
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 2)
+            test.assert_eq(list.len(smtpsend.refused_of(got.session)), 0)
+            test.case("and an event for the sender and each accepted recipient")
+            test.assert_eq(list.len(got.events), 3)
+
+    test.case("a refused recipient is an event and not the end of the message")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(),
+                       holding("250 2.1.0 Ok\r\n250 2.1.5 Ok\r\n550 5.1.1 No such user here\r\n"),
+                       caps_with(true, 0, [])),
+                       quiet, two, 0)
+        Err(e)  => test.fail("the envelope was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 1)
+            let refusals = smtpsend.refused_of(got.session)
+            test.assert_eq(list.len(refusals), 1)
+            if list.len(refusals) == 1
+                test.assert_eq_str(refusals[0].recipient, "second@example.com")
+                test.assert_eq(refusals[0].code, 550)
+
+    test.case("and a message with nobody left to deliver to is refused")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(),
+                       holding("250 2.1.0 Ok\r\n550 5.1.1 No such user here\r\n550 5.1.1 Nor this one\r\n"),
+                       caps_with(true, 0, [])),
+                       quiet, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "every recipient was refused and nothing was sent")
+        Ok(_)  => test.fail("an envelope nobody would accept was accepted")
+
+    test.case("a write that fails is reported before an answer is read")
+    match smtpsend.send_envelope(at(SmtpReady),
+                                 SmtpUnwritable { why: "the socket is gone" }, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("the envelope was written to a dead socket")
+
+    test.case("and a pipelined group whose first command will not go out is the same verdict")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(), holding(""), caps_with(true, 0, [])),
+              SmtpUnwritable { why: "the socket is gone" }, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("a pipelined group was written to a dead socket")
+
+    test.case("and an answer that never comes after one that did is a break")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(),
+                       holding("250 2.1.0 Ok\r\n"), caps_with(true, 0, [])),
+              SmtpMute { times_out: false }, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: broken pipe")
+        Ok(_)  => test.fail("a mute server accepted an envelope")
+
+    test.case("a message over the announced limit is refused before anything is sent")
+    match smtpsend.send_envelope(with_caps(SmtpReady, caps_with(true, 5, [])),
+                                 quiet, a_message(), 0)
+        Err(e) =>
+            test.assert(str.starts_with(e.message(), "the message is "))
+            test.assert(str.contains(e.message(), "and the server announced a limit of 5"))
+        Ok(_)  => test.fail("a message over the server's limit was sent")
+
+@test
+fn test_an_envelope_the_server_cannot_pipeline_goes_one_command_at_a_time() [io]
+    // Either the server did not announce PIPELINING or the caller
+    // turned it off: the sender's verdict arrives before a single
+    // recipient is named, because a server that refused the sender is
+    // about to refuse every recipient too.
+    let quiet = SmtpScript { incoming: bytes.from_str(""), encrypted: false }
+    let two = addressed("sender@example.com",
+                        ["first@example.com", "second@example.com"],
+                        ["first@example.com", "second@example.com"], [], None)
+    let three_ok = "250 2.1.0 Ok\r\n250 2.1.5 Ok\r\n250 2.1.5 Ok\r\n"
+
+    test.case("a caller that turned pipelining off")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(), holding(three_ok),
+                       caps_with(true, 0, [])),
+                       quiet, two, 0)
+        Err(e)  => test.fail("the envelope was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                               "in a transaction")
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 2)
+
+    test.case("and a server that never offered it")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, open_options(), holding(three_ok),
+                       caps_with(false, 0, [])),
+                       quiet, two, 0)
+        Err(e)  => test.fail("the envelope was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                               "in a transaction")
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 2)
+
+    test.case("a sender the server refuses stops the envelope before a recipient is named")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(),
+                       holding("550 Bad sender here\r\n"), caps_with(true, 0, [])),
+              quiet, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the server answered MAIL FROM with 550: Bad sender here")
+        Ok(_)  => test.fail("a refused sender was accepted")
+
+    test.case("a write that fails is the connection")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(), holding(""), caps_with(true, 0, [])),
+              SmtpUnwritable { why: "the socket is gone" }, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("a dead socket accepted an envelope")
+
+    test.case("and a second write that fails is the same verdict, one command later")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(), holding("250 2.1.0 Ok\r\n"),
+                       caps_with(true, 0, [])),
+              SmtpRefuses { incoming: bytes.from_str("250 2.1.5 Ok\r\n250 2.1.5 Ok\r\n"),
+                            verb: "RCPT" },
+                            two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the RCPT was refused")
+        Ok(_)  => test.fail("a refused RCPT line was accepted")
+
+    test.case("the sender's own answer never arriving is a deadline")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(), holding(""), caps_with(true, 0, [])),
+              SmtpMute { times_out: true }, two, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "MAIL FROM did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a mute server accepted an envelope")
+
+    test.case("and a recipient's answer never arriving is a break")
+    match smtpsend.send_envelope(
+              prepared(SmtpReady, sequential_options(), holding("250 2.1.0 Ok\r\n"),
+                       caps_with(true, 0, [])),
+              SmtpMute { times_out: false }, two, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: broken pipe")
+        Ok(_)  => test.fail("a mute server accepted a recipient")
+
+@test
+fn test_a_password_goes_out_only_on_a_wire_this_client_can_trust() [io]
+    // The refusal that keeps a password off a cleartext wire is made
+    // three ways: the option that demands TLS, the option that demands
+    // a safe mechanism, and the preference order that only ever offers
+    // a safe one when the caller asked for safe auth.
+    let accepted = SmtpScript { incoming: bytes.from_str("235 2.7.0 Authenticated\r\n"),
+                                encrypted: false }
+    let secret = str_to_bytes("s3cret")
+
+    test.case("a session that requires TLS will not authenticate over a cleartext wire")
+    match smtpsend.authenticate(with_options(SmtpReady, strict_options()), accepted,
+                                "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "no STARTTLS, and this session requires TLS")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a password was sent over a cleartext wire")
+
+    test.case("and the same guard stands in front of a mechanism the caller chose itself")
+    match smtpsend.authenticate_with(with_options(SmtpReady, strict_options()),
+                                     accepted, SmtpAuthCramMd5, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "no STARTTLS, and this session requires TLS")
+        Ok(_)  => test.fail("CRAM-MD5 was sent over a cleartext wire against the options")
+
+    test.case("a mechanism that puts the password on the wire is refused where safe auth was asked for")
+    let careful = SmtpSession { state: SmtpReady, options: unsafe_options(),
+                                reader: smtpwire.reader(),
+                                capabilities: caps_with(true, 0, ["PLAIN", "LOGIN"]),
+                                tls: false, accepted: [], refused: [] }
+    match smtpsend.authenticate_with(careful, accepted, SmtpAuthPlain, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "every mechanism the server offered puts the password on a cleartext wire: PLAIN LOGIN")
+        Ok(_)  => test.fail("PLAIN was sent over a cleartext wire")
+
+    test.case("and the preference order considers only safe mechanisms under that option")
+    match smtpsend.authenticate(careful, accepted, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "every mechanism the server offered puts the password on a cleartext wire: PLAIN LOGIN")
+        Ok(_)  => test.fail("PLAIN was chosen when the caller asked for safe auth")
+
+    test.case("while a server that offered nothing is told apart from one that offered only PLAIN")
+    let empty_offering = SmtpSession { state: SmtpReady, options: unsafe_options(),
+                                       reader: smtpwire.reader(),
+                                       capabilities: caps_with(true, 0, []),
+                                       tls: false, accepted: [], refused: [] }
+    match smtpsend.authenticate(empty_offering, accepted, "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the server offered no AUTH mechanism at all")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a server offering nothing authenticated a session")
+
+    test.case("and the same session over a transport that reports TLS may use PLAIN")
+    // The question is put to the TRANSPORT and not to the session's own
+    // field: the field is what an attacker who stripped the STARTTLS
+    // would like to stay true, so a session claiming `tls` over a
+    // transport that denies it is refused.
+    let secure = SmtpSession { state: SmtpReady, options: unsafe_options(),
+                               reader: smtpwire.reader(),
+                               capabilities: caps_with(true, 0, ["PLAIN"]),
+                               tls: true, accepted: [], refused: [] }
+    match smtpsend.authenticate_with(secure,
+                                     SmtpScript { incoming: bytes.from_str("235 2.7.0 Authenticated\r\n"),
+                                                  encrypted: true },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e)  => test.fail("PLAIN over TLS was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                               "authenticated")
+
+    test.case("while the same session over a cleartext transport is refused for its own field")
+    match smtpsend.authenticate_with(secure, accepted, SmtpAuthPlain, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "every mechanism the server offered puts the password on a cleartext wire: PLAIN")
+        Ok(_)  => test.fail("a session's own claim of encryption was believed")
+
+    test.case("a challenge that is not base64 fails a CRAM exchange with its own words")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpScript { incoming: bytes.from_str("334 not-base64!\r\n"),
+                                                  encrypted: false },
+                                     SmtpAuthCramMd5, "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the exchange failed: the challenge is not base64: not-base64!")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a challenge this client could not read was answered")
+
+    test.case("AUTH may be sent again from a session that has authenticated before")
+    match smtpsend.authenticate(at(SmtpAuthenticated), accepted, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(), "the server offered no AUTH mechanism at all")
+        Ok(_)  => test.fail("AUTH was sent to a server that never offered one")
+
+@test
+fn test_an_auth_exchange_is_one_line_at_a_time_until_the_server_decides() [io]
+    let secret = str_to_bytes("s3cret")
+
+    test.case("a 235 ends the exchange and the session says who signed in")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpScript { incoming: bytes.from_str("235 2.7.0 Authenticated\r\n"),
+                                                  encrypted: false },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e)  => test.fail("AUTH was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                               "authenticated")
+            test.assert_eq(list.len(got.events), 1)
+            match got.events[0]
+                SmtpAuthenticatedAs(who) => test.assert_eq_str(who, "tim")
+                _                        => test.fail("the event was not the sign-in")
+
+    test.case("a 535 is a refusal the caller can read and does not retry")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpScript { incoming: bytes.from_str("535 5.7.8 Bad credentials\r\n"),
+                                                  encrypted: false },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the exchange failed: the server refused the exchange: 535 5.7.8 Bad credentials")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("bad credentials were accepted")
+
+    test.case("and a 454 is the same shape with a class worth another try")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpScript { incoming: bytes.from_str("454 4.7.0 Temporary failure\r\n"),
+                                                  encrypted: false },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e) =>
+            test.assert(str.contains(e.message(),
+                        "the server refused the exchange: 454 4.7.0 Temporary failure"))
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a temporary AUTH failure was treated as an answer")
+
+    test.case("a write that fails is the connection")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpUnwritable { why: "the socket is gone" },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("AUTH was written to a dead socket")
+
+    test.case("a server that never answers is a deadline")
+    match smtpsend.authenticate_with(at(SmtpReady), SmtpMute { times_out: true },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "AUTH did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a mute server authenticated a session")
+
+    test.case("a prompt the mechanism has no answer left for fails the exchange")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpScript { incoming: bytes.from_str("334 \r\n"),
+                                                  encrypted: false },
+                                     SmtpAuthPlain, "tim", secret, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the exchange failed: the server prompted a 1th time and the mechanism has no answer left")
+            test.assert(not smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a second prompt for PLAIN was answered")
+
+    test.case("and a continuation line the transport will not take is the connection")
+    match smtpsend.authenticate_with(at(SmtpReady),
+                                     SmtpNoContinue { incoming: bytes.from_str("334 VXNlcm5hbWU6\r\n") },
+                                     SmtpAuthLogin, "tim", secret, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the authentication line was refused")
+        Ok(_)  => test.fail("a refused AUTH line was treated as sent")
+
+@test
+fn test_the_body_goes_out_after_the_354_and_the_verdict_is_the_last_reply() [io]
+    test.case("a 354, the body, then the queue's own words")
+    match smtpsend.send_data(at(SmtpInTransaction),
+                             SmtpScript { incoming: bytes.from_str("354 Go ahead\r\n250 2.0.0 Ok: queued as 1A2B\r\n"),
+                                          encrypted: false },
+                             a_message(), 0)
+        Err(e)  => test.fail("the body was refused: " + e.message())
+        Ok(got) =>
+            test.case("the transaction is over and the session is ready again")
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "ready")
+            test.case("with nothing carried out of it")
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 0)
+            test.assert_eq(list.len(smtpsend.refused_of(got.session)), 0)
+            test.case("and one event carrying the queue's own words")
+            test.assert_eq(list.len(got.events), 1)
+            match got.events[0]
+                SmtpMessageAccepted(queued) => test.assert_eq_str(queued, "2.0.0 Ok: queued as 1A2B")
+                _                           => test.fail("the event was not the acceptance")
+
+    test.case("and the state a finished transaction returns to remembers that it was encrypted")
+    match smtpsend.send_data(encrypted(prepared(SmtpInTransaction, open_options(),
+                                                holding("354 Go ahead\r\n250 2.0.0 Ok\r\n"),
+                                                no_caps())),
+                             SmtpScript { incoming: bytes.from_str(""), encrypted: true },
+                             a_message(), 0)
+        Err(e)  => test.fail("the body was refused: " + e.message())
+        Ok(got) => test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                                      "secured")
+
+    test.case("a session that was not told to go ahead is refused")
+    match smtpsend.send_data(at(SmtpInTransaction),
+                             SmtpScript { incoming: bytes.from_str("550 No data for you\r\n"),
+                                          encrypted: false },
+                                          a_message(), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the server answered DATA with 550: No data for you")
+        Ok(_)  => test.fail("a refused DATA was accepted")
+
+    test.case("DATA's own answer never arriving is a deadline")
+    match smtpsend.send_data(at(SmtpInTransaction), SmtpMute { times_out: true },
+                             a_message(), 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "DATA did not answer within 300000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a mute server took a body")
+
+    test.case("a write that fails is the connection")
+    match smtpsend.send_data(at(SmtpInTransaction),
+                             SmtpUnwritable { why: "the socket is gone" },
+                             a_message(), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("DATA was written to a dead socket")
+
+    test.case("a body the transport will not take is the same verdict one write later")
+    match smtpsend.send_data(at(SmtpInTransaction),
+                             SmtpNoBody { incoming: bytes.from_str("354 Go ahead\r\n") },
+                             a_message(), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the body was refused")
+        Ok(_)  => test.fail("a refused body was treated as sent")
+
+    test.case("and the answer after the final dot waits on the ten-minute budget")
+    match smtpsend.send_data(prepared(SmtpInTransaction, open_options(),
+                                      holding("354 Go ahead\r\n"), no_caps()),
+                             SmtpMute { times_out: true }, a_message(), 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(),
+                "the final dot did not answer within 600000 ms")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a mute server took the final dot")
+
+    test.case("a peer that hangs up after the body is a connection to remake")
+    match smtpsend.send_data(prepared(SmtpInTransaction, open_options(),
+                                      holding("354 Go ahead\r\n"), no_caps()),
+                             SmtpMute { times_out: false }, a_message(), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: broken pipe")
+        Ok(_)  => test.fail("a broken connection took a body")
+
+    test.case("a message that cannot be rendered never reaches the wire")
+    match smtpsend.send_data(at(SmtpInTransaction),
+                             SmtpUnwritable { why: "never written" },
+                             addressed("sender@example.com", [], [], [], None), 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the message could not be rendered: no recipients: the server would accept the message and deliver it to nobody")
+        Ok(_)  => test.fail("a message that cannot be rendered was sent")
+
+@test
+fn test_a_transaction_is_abandoned_without_losing_the_session() [io]
+    let quiet = SmtpScript { incoming: bytes.from_str(""), encrypted: false }
+
+    test.case("RSET is answered 250 and the session keeps what it needs")
+    match smtpsend.reset(prepared(SmtpInTransaction, open_options(),
+                                  holding("250 2.0.0 Ok\r\n"), no_caps()),
+                                  quiet, 0)
+        Err(e)  => test.fail("RSET was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "ready")
+            test.assert_eq(list.len(got.events), 0)
+
+    test.case("an encrypted session comes back secured rather than ready")
+    match smtpsend.reset(encrypted(prepared(SmtpInTransaction, open_options(),
+                                            holding("250 2.0.0 Ok\r\n"), no_caps())),
+                         SmtpScript { incoming: bytes.from_str(""), encrypted: true }, 0)
+        Err(e)  => test.fail("RSET was refused: " + e.message())
+        Ok(got) => test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                                      "secured")
+
+    test.case("the recipients of the abandoned transaction go with it")
+    let in_flight = SmtpSession { state: SmtpInTransaction, options: open_options(),
+                                  reader: holding("250 2.0.0 Ok\r\n"),
+                                  capabilities: no_caps(), tls: false,
+                                  accepted: ["first@example.com"],
+                                  refused: [SmtpRefusal { recipient: "second@example.com",
+                                                          code: 550, enhanced: "5.1.1",
+                                                          text: "no such user" }] }
+    match smtpsend.reset(in_flight, quiet, 0)
+        Err(e)  => test.fail("RSET was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq(list.len(smtpsend.accepted_of(got.session)), 0)
+            test.assert_eq(list.len(smtpsend.refused_of(got.session)), 0)
+
+    test.case("and every state after EHLO may send it, encrypted or signed in")
+    match smtpsend.reset(prepared(SmtpSecured, open_options(),
+                                  holding("250 2.0.0 Ok\r\n"), no_caps()),
+                                  quiet, 0)
+        Err(e)  => test.fail("RSET was refused from a secured session: " + e.message())
+        Ok(got) => test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                                      "ready")
+
+    match smtpsend.reset(prepared(SmtpAuthenticated, open_options(),
+                                  holding("250 2.0.0 Ok\r\n"), no_caps()),
+                                  quiet, 0)
+        Err(e)  => test.fail("RSET was refused from an authenticated session: " + e.message())
+        Ok(got) => test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                                      "ready")
+
+    test.case("a write that fails is the connection")
+    match smtpsend.reset(at(SmtpReady), SmtpUnwritable { why: "the socket is gone" }, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("RSET was written to a dead socket")
+
+    test.case("and a reply that never arrives is a break")
+    match smtpsend.reset(at(SmtpReady), SmtpMute { times_out: false }, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: broken pipe")
+        Ok(_)  => test.fail("a mute server answered RSET")
+
+    test.case("QUIT closes the session and reads nothing")
+    match smtpsend.quit(at(SmtpReady),
+                        SmtpScript { incoming: bytes.from_str("221 Bye\r\n"),
+                                     encrypted: false },
+                                     0)
+        Err(e)  => test.fail("QUIT was refused: " + e.message())
+        Ok(got) =>
+            test.assert_eq_str(state_text(smtpsend.state_of(got.session)), "closed")
+            test.assert_eq(list.len(got.events), 0)
+
+    test.case("QUIT is allowed from inside a transaction")
+    match smtpsend.quit(at(SmtpInTransaction), quiet, 0)
+        Err(e)  => test.fail("QUIT was refused: " + e.message())
+        Ok(got) => test.assert_eq_str(state_text(smtpsend.state_of(got.session)),
+                                      "closed")
+
+    test.case("and a write that fails is the connection there too")
+    match smtpsend.quit(at(SmtpReady), SmtpUnwritable { why: "the socket is gone" }, 0)
+        Err(e) => test.assert_eq_str(e.message(),
+                    "the connection failed: the socket is gone")
+        Ok(_)  => test.fail("QUIT was written to a dead socket")
+
+@test
+fn test_a_reply_code_is_classified_by_its_first_digit() [io]
+    // The whole of the distinction a caller retries on: 2yz worked,
+    // 3yz wants more, 4yz is a server that was busy, and 5yz is a
+    // refusal that trying again will not change.
+    test.case("2yz is success")
+    test.assert(smtpwire.class_of(200) == SmtpPositive)
+    test.assert(smtpwire.class_of(250) == SmtpPositive)
+    test.assert(smtpwire.class_of(299) == SmtpPositive)
+    test.assert(smtpwire.is_positive(250))
+    test.assert(smtpwire.is_positive(299))
+    test.assert(not smtpwire.is_positive(354))
+
+    test.case("3yz is intermediate: the server is waiting for something")
+    test.assert(smtpwire.class_of(354) == SmtpIntermediate)
+    test.assert(smtpwire.class_of(300) == SmtpIntermediate)
+    test.assert(not smtpwire.is_positive(354))
+    test.assert(not smtpwire.is_temporary(354))
+
+    test.case("4yz is transient, and it is the only class a caller retries")
+    test.assert(smtpwire.class_of(400) == SmtpTransient)
+    test.assert(smtpwire.class_of(451) == SmtpTransient)
+    test.assert(smtpwire.class_of(499) == SmtpTransient)
+    test.assert(smtpwire.is_temporary(451))
+    test.assert(smtpwire.is_temporary(499))
+    test.assert(not smtpwire.is_temporary(250))
+
+    test.case("5yz is permanent: the same message gets the same answer")
+    test.assert(smtpwire.class_of(500) == SmtpPermanent)
+    test.assert(smtpwire.class_of(550) == SmtpPermanent)
+    test.assert(smtpwire.class_of(599) == SmtpPermanent)
+    test.assert(not smtpwire.is_temporary(550))
+
+    test.case("and a code outside 200..599 still answers something")
+    test.assert(smtpwire.class_of(199) == SmtpPositive)
+    test.assert(smtpwire.class_of(600) == SmtpPermanent)
+
+@test
+fn test_a_failure_is_temporary_when_and_only_when_a_retry_could_work() [io]
+    test.case("a connection that dropped is worth remaking")
+    test.assert(smtpsend.is_temporary(SmtpConnectionFailed(IoBrokenPipe)))
+
+    test.case("and a deadline is worth waiting out")
+    test.assert(smtpsend.is_temporary(SmtpTimedOut("EHLO", 300000)))
+
+    test.case("a 4yz reply is the server being busy")
+    test.assert(smtpsend.is_temporary(SmtpUnexpectedReply("EHLO", 451, "4.3.0", "try later")))
+
+    test.case("and a 5yz one is the server refusing")
+    test.assert(not smtpsend.is_temporary(SmtpUnexpectedReply("EHLO", 550, "5.1.1", "no such user")))
+
+    test.case("the same two classes decide whether an AUTH refusal is worth retrying")
+    test.assert(smtpsend.is_temporary(SmtpAuthFailed(SmtpAuthRejected(454, "temporary failure"))))
+    test.assert(not smtpsend.is_temporary(SmtpAuthFailed(SmtpAuthRejected(535, "bad credentials"))))
+
+    test.case("but a challenge this client cannot read is its own failure")
+    test.assert(not smtpsend.is_temporary(SmtpAuthFailed(SmtpChallengeNotBase64("not base64!"))))
+
+    test.case("a message the server will refuse again is not worth resending")
+    test.assert(not smtpsend.is_temporary(SmtpMessageRefused(SmtpNoRecipients)))
+
+    test.case("nor is a command sent from a state that cannot send it")
+    test.assert(not smtpsend.is_temporary(SmtpWrongState("EHLO", "closed")))
+
+    test.case("nor an arrival the codec refused: one byte is not one minute")
+    test.assert(not smtpsend.is_temporary(SmtpWireRefused(SmtpMalformedReply(0))))
+
+    test.case("and the refusals this client makes for its own safety are permanent")
+    test.assert(not smtpsend.is_temporary(SmtpNoStartTls))
+    test.assert(not smtpsend.is_temporary(SmtpNoSafeMechanism(["PLAIN"])))
+    test.assert(not smtpsend.is_temporary(SmtpNoRecipientAccepted))
+    test.assert(not smtpsend.is_temporary(SmtpMessageTooLarge(100, 5)))
+    test.assert(not smtpsend.is_temporary(SmtpPipelinedAfterStartTls(14)))
+
+// ── over a real socket ────────────────────────────────────────────────
+
+// A loopback listener with a client connected to it, and `script`
+// already pushed down the connection.
+//
+// The replies are in flight before the client sends anything, which is
+// what a single-threaded test can do: an SMTP reply does not depend on
+// the command that asks for it.  The receive deadlines bound every read
+// on both sides, so a client waiting for a byte that will never come
+// fails the test rather than hanging it.
+//
+// There is no loopback interface to be missing on the machine that runs
+// a test, so a connection that cannot be made is this file's bug and it
+// panics rather than answering `None` for every caller to match on.
+struct Wire
+    tcp: SmtpTcp
+    peer: Sock
+
+fn wire(script: Str, read_deadline_ms: Int) -> Wire [io, net]
+    let Some(server) = net.listen_on("127.0.0.1", 0) else core.panic.panic("smtp_api_tests: no loopback listener")
+    let port = net.local_port(server)
+    let Ok(tcp) = smtptrans.dial_tcp("127.0.0.1", port) else core.panic.panic("smtp_api_tests: the client would not connect")
+    let Some((peer, _)) = net.accept(server) else core.panic.panic("smtp_api_tests: the connection was not accepted")
+    let _ = smtptrans.stream_of(tcp).set_recv_timeout(read_deadline_ms)
+    let _ = net.set_recv_timeout(peer, 2000)
+    if str.len(script) > 0
+        let _ = net.send(peer, script)
+    net.close(server)
+    Wire { tcp: tcp, peer: peer }
+
+@test
+fn test_a_peer_that_hung_up_is_a_connection_the_caller_remakes() [io, net]
+    // What a tape cannot do: be closed by the far end.  The bytes go
+    // out of a socket that no one is reading any more, and every step
+    // after the close reports the one verdict a caller acts on — remake
+    // the connection — rather than a deadline to wait out.
+    let w = wire("", 2000)
+    let s = smtpsend.session(smtpsend.default_options())
+    net.close(w.peer)
+
+    test.case("a greeting the peer will never send is a broken pipe, not a deadline")
+    match smtpsend.read_greeting(s, w.tcp, 0)
+        Err(e) =>
+            test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+            test.assert(smtpsend.is_temporary(e))
+        Ok(_)  => test.fail("a closed peer greeted a session")
+
+    test.case("and a command written into the closed connection is the same verdict")
+    // The step is sent from a state that may send it — the session a
+    // failed greeting leaves behind is still awaiting one — and the
+    // deadline the reader was built with is two seconds, so a refusal
+    // here is the close and not the clock.
+    match smtpsend.ehlo(at(SmtpReady), w.tcp, 0)
+        Err(e) => test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+        Ok(_)  => test.fail("EHLO was answered by a peer that had gone")
+
+    test.case("once the far end's reset has come back, the write itself fails")
+    match smtpsend.ehlo(at(SmtpReady), w.tcp, 0)
+        Err(e) => test.assert_eq_str(e.message(), "the connection failed: broken pipe")
+        Ok(_)  => test.fail("EHLO was written into a reset connection")
+
+@test
+fn test_starttls_over_a_real_socket_reaches_the_handshake_this_stdlib_lacks() [io, net]
+    // `std.tls` completes the SERVER half of a handshake on a socket
+    // `net.accept` returned, and `tls.connect` opens its own socket for
+    // the client half.  STARTTLS is neither shape — a client handshake
+    // over a socket the caller already holds — so a real connection
+    // gets a refusal that names the missing primitive, and the session
+    // is left where it was rather than half-upgraded.
+    let w = wire("220 smtp.example.com ESMTP\r\n"
+                 + "250-smtp.example.com\r\n"
+                 + "250-STARTTLS\r\n"
+                 + "250 PIPELINING\r\n"
+                 + "220 2.0.0 Ready to start TLS\r\n",
+                 2000)
+    let s = smtpsend.session(smtpsend.default_options())
+
+    match smtpsend.read_greeting(s, w.tcp, 0)
+        Err(e)    => test.fail("the greeting failed: " + e.message())
+        Ok(greet) =>
+            match smtpsend.ehlo(greet.session, w.tcp, 0)
+                Err(e)    => test.fail("EHLO failed: " + e.message())
+                Ok(ready) =>
+                    test.case("the cleartext server offered STARTTLS")
+                    test.assert(smtpsend.capabilities_of(ready.session).starttls)
+
+                    match smtpsend.starttls(ready.session, w.tcp, "smtp.example.com", 0)
+                        Ok(_)  => test.fail("a handshake std.tls cannot do was completed")
+                        Err(e) =>
+                            test.case("and the upgrade is refused where the primitive is missing")
+                            test.assert_eq_str(e.message(),
+                                "the connection failed: STARTTLS to smtp.example.com is not available: std.tls has no client handshake over an already-open socket")
+
+                            test.case("as a connection the caller must remake, not a reply to re-read")
+                            test.assert(smtpsend.is_temporary(e))
