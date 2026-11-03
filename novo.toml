@@ -39,7 +39,7 @@ maintainers = ["novo-lang"]
 # reachable module for — and an interface is all that floor ever
 # proved.  A body is not the signature above it, so the floor moves to
 # the compiler the bodies were verified against.
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
