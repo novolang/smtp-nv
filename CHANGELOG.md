@@ -5,6 +5,10 @@ All notable changes to smtp-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-27
+
+- The README function that submits a message calls `quit` without a binding; the `!` after the call still passes a failure to the caller.  No signature of the package changed.
+
 ## 0.1.0 — 2026-10-13
 
 The implementation of the interface published as 0.0.1 through 0.0.4.

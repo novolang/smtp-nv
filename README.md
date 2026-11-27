@@ -123,7 +123,7 @@ fn submit(host: Str, user: Str, secret: [u8],
     // MAIL FROM and one RCPT TO per recipient, then DATA and the body.
     s = smtpsend.send_envelope(s, tls, m, smtpsend.now_ms())!.session
     s = smtpsend.send_data(s, tls, m, smtpsend.now_ms())!.session
-    let _ = smtpsend.quit(s, tls, smtpsend.now_ms())!
+    smtpsend.quit(s, tls, smtpsend.now_ms())!
     Ok()
 
 fn main() [io, net, time]
