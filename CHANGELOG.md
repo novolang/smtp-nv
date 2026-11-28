@@ -9,6 +9,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
 - The README function that submits a message calls `quit` without a binding; the `!` after the call still passes a failure to the caller.  No signature of the package changed.
 
+The manifest declares `host_only = true`: the package opens sockets and speaks TLS of the host, so a project at the embedded tier does not hold it.  No signature of the package changed.
+
 ## 0.1.0 — 2026-10-13
 
 The implementation of the interface published as 0.0.1 through 0.0.4.

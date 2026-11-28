@@ -27,6 +27,9 @@ stability   = "experimental"
 # have advertised a `core` package that no `core` consumer wants.
 layer       = "host"
 
+# The package opens sockets and speaks TLS, so it runs on a host.
+host_only   = true
+
 category    = "networking"
 
 tags        = ["smtp", "email", "submission", "rfc5322", "mime", "starttls", "auth"]
